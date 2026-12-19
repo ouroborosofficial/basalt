@@ -26,6 +26,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <cstdio>
 
 namespace basalt::models::mistral5 {
 
@@ -222,6 +223,9 @@ private:
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
+    void df_dump_to(int64_t frontier);   // write positions df_dumped_ .. frontier - 1 to the dump file
+    void df_dump_tokens(const int32_t* tokens, int64_t pos0, int n);   // the rows' (pos, token) pairs
+    void df_reset_dump();   // a boundary sentinel, positions restarting
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
@@ -279,6 +283,15 @@ private:
     float* logits_ = nullptr;                // [kRows][V]
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
+    // measurement scaffolding (BASALT_M5_TAPDUMP): position-indexed taps for the DFlash2 acceptance harness: slot 0..3
+    // the sparse-attention inputs at pattern positions 5, 21, 39, 57, slot 4 the final normed state. Extraction is in
+    // the forward graph (device copies); dumping happens host-side after a window or chunk, drafting off only.
+    float* df_taps_ = nullptr;               // [kDfTapCap][5][E]
+    float* df_taps_h_ = nullptr;             // pinned staging of one position's rows
+    static constexpr int64_t kDfTapCap = 4096;
+    int64_t df_dumped_ = 0;                  // positions written to the dump so far (contiguous, drafting off)
+    FILE* df_dump_ = nullptr;
+    FILE* df_tok_dump_ = nullptr;            // (pos, token) pairs, appended per row (the harness dedupes)
     float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;

@@ -918,4 +918,24 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     check("gdp_gate_norm");
 }
 
+// ---- measurement scaffolding: DFlash2 tap extraction (not upstream; the acceptance-measurement harness) --------------
+
+__global__ void tap_scatter_kernel(const float* __restrict__ x, const int32_t* __restrict__ pos, int width, int slot,
+                                   int64_t tap_ld, int64_t cap, float* __restrict__ taps) {
+    const int r = blockIdx.x;
+    const int64_t p = pos[r];
+    if (p < 0 || p >= cap) return;
+    float* dst = taps + p * tap_ld + (int64_t) slot * width;
+    const float* src = x + (size_t) r * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) dst[i] = src[i];
+}
+
+void tap_scatter(const float* x, const int32_t* pos, int rows, int width, int slot, int64_t tap_ld, int64_t cap,
+                 float* taps, void* stream) {
+    if (rows <= 0 || taps == nullptr) return;
+    tap_scatter_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, pos, width, slot, tap_ld, cap, taps);
+    check("tap_scatter");
+}
+
 }  // namespace basalt::models::mistral5
+

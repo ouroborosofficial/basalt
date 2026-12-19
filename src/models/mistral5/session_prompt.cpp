@@ -145,6 +145,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         ~StopScope() { p = nullptr; }
     } stop_scope{stop_};
     stop_ = r.stop ? &r.stop : nullptr;
+    if (df_taps_ != nullptr && r.pos == 0 && df_dumped_ > 0) df_reset_dump();   // measurement scaffolding
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
@@ -176,6 +177,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
     if (done == r.n_tokens) stale_ = false;
+    df_dump_to(r.pos + done);   // measurement scaffolding (a no-op unless BASALT_M5_TAPDUMP)
+    if (r.tokens != nullptr) df_dump_tokens(r.tokens, r.pos, (int) done);
     return {};
 }
 

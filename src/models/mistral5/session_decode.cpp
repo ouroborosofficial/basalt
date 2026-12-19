@@ -44,6 +44,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
     stale_ = false;
+    df_dump_to(r.pos + r.n_tokens);   // measurement scaffolding (a no-op unless BASALT_M5_TAPDUMP)
+    df_dump_tokens(r.tokens, r.pos, r.n_tokens);
     return {};
 }
 

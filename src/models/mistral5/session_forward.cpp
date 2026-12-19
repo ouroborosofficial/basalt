@@ -380,6 +380,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        if (df_taps_ != nullptr && b.b.kind == Kind::Sdsa) {   // measurement scaffolding: the DFlash2 interior taps
+            int slot;
+            if (b.b.layer == 5) slot = 0;
+            else if (b.b.layer == 21) slot = 1;
+            else if (b.b.layer == 39) slot = 2;
+            else if (b.b.layer == 57) slot = 3;
+            else slot = -1;
+            if (slot >= 0) tap_scatter(w.xa, pos, rows, E, slot, 5 * (int64_t) E, kDfTapCap, df_taps_, stream_);
+        }
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
@@ -395,6 +404,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         return;
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
+    if (df_taps_ != nullptr) tap_scatter(w.hn, pos, rows, E, 4, 5 * (int64_t) E, kDfTapCap, df_taps_, stream_);   // measurement scaffolding
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);

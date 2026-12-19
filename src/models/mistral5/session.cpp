@@ -2,6 +2,8 @@
 // session_bytes.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/log.hpp"
+
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -12,6 +14,8 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 
 namespace basalt::models::mistral5 {
@@ -370,6 +374,27 @@ bool Session::init(std::string& err) {
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
     }
+    if (const char* dump = getenv("BASALT_M5_TAPDUMP")) {   // measurement scaffolding: the DFlash2 tap harness
+        bool ok = true;
+        df_taps_ = (float*) alloc((size_t) kDfTapCap * 5 * g_.n_embd * 4, ok);
+        void* th = nullptr;
+        if (ok && cudaHostAlloc(&th, (size_t) 5 * g_.n_embd * 4, cudaHostAllocDefault) == cudaSuccess) {
+            pinned_.push_back(th);
+            df_taps_h_ = (float*) th;
+        }
+        if (ok && df_taps_h_ != nullptr) {
+            cudaMemset(df_taps_, 0, (size_t) kDfTapCap * 5 * g_.n_embd * 4);
+            df_dump_ = fopen(dump, "wb");
+            std::string tokpath = std::string(dump) + ".tokens";
+            df_tok_dump_ = fopen(tokpath.c_str(), "wb");
+        }
+        if (df_taps_ == nullptr || df_taps_h_ == nullptr || df_dump_ == nullptr) {
+            df_taps_ = nullptr;
+            if (df_dump_ != nullptr) { fclose(df_dump_); df_dump_ = nullptr; }
+        } else {
+            basalt::log::info("basalt mistral5", "tap dump to %s (measurement scaffolding, drafting off)", dump);
+        }
+    }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;
         return alloc(bytes, k);
@@ -452,6 +477,55 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
     auto s = std::make_unique<Session>(model);
     if (!s->init(err)) return nullptr;
     return s;
+}
+
+
+// measurement scaffolding: positions df_dumped_ .. frontier - 1 of the tap buffer to the dump file, one record
+// (pos i32, then 5 x E fp32) a position. Runs after a window or chunk has synced; drafting off, so every processed
+// position is final (no rejected rows rewriting them later).
+void Session::df_reset_dump() {
+    if (df_dump_ == nullptr) return;
+    const int32_t neg = -1;   // a full-stride record with pos -1: the generation boundary marker
+    fwrite(&neg, 4, 1, df_dump_);
+    std::vector<char> zeros((size_t) 5 * g_.n_embd * 4, 0);
+    fwrite(zeros.data(), 1, zeros.size(), df_dump_);
+    fflush(df_dump_);
+    if (df_tok_dump_ != nullptr) {
+        const int64_t rec[2] = {-1, -1};
+        fwrite(rec, 8, 2, df_tok_dump_);
+        fflush(df_tok_dump_);
+    }
+    df_dumped_ = 0;
+}
+
+void Session::df_dump_tokens(const int32_t* tokens, int64_t pos0, int n) {
+    if (df_tok_dump_ == nullptr || tokens == nullptr) return;
+    for (int i = 0; i < n; ++i) {
+        const int64_t rec[2] = {pos0 + i, (int64_t) tokens[i]};
+        fwrite(rec, 8, 2, df_tok_dump_);
+    }
+    fflush(df_tok_dump_);
+}
+
+void Session::df_dump_to(int64_t frontier) {
+    if (df_dump_ == nullptr || df_taps_ == nullptr) return;
+    frontier = std::min(frontier, kDfTapCap);
+    const int64_t row_floats = 5 * (int64_t) g_.n_embd;
+    while (df_dumped_ < frontier) {
+        if (cudaMemcpyAsync(df_taps_h_, df_taps_ + df_dumped_ * row_floats, (size_t) row_floats * 4, cudaMemcpyDeviceToHost,
+                            stream_) != cudaSuccess ||
+            cudaStreamSynchronize(stream_) != cudaSuccess) {
+            fclose(df_dump_);
+            df_dump_ = nullptr;
+            df_taps_ = nullptr;   // stop the scaffolding: the dump is broken
+            return;
+        }
+        const int32_t p = (int32_t) df_dumped_;
+        fwrite(&p, 4, 1, df_dump_);
+        fwrite(df_taps_h_, 4, (size_t) row_floats, df_dump_);
+        ++df_dumped_;
+    }
+    fflush(df_dump_);
 }
 
 }  // namespace basalt::models::mistral5

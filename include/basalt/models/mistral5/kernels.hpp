@@ -293,4 +293,10 @@ void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* st
 /// gelu (tanh form) of fp32 rows to BF16.
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
 
+/// taps[pos[r] * tap_ld + slot * width + i] = x[r][i]: a position-indexed tap row written per row (positions on the
+/// device; out-of-range positions skipped). Measurement scaffolding for the DFlash2 tap extraction.
+void tap_scatter(const float* x, const int32_t* pos, int rows, int width, int slot, int64_t tap_ld, int64_t cap,
+                 float* taps, void* stream);
+
 }  // namespace basalt::models::mistral5
+
