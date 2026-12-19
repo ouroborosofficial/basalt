@@ -14,6 +14,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -374,9 +375,18 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+    for (const ExpertLayer& el : pack_.experts) {
+        if (el.gu_type == 39 &&
+            el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+        if (kernels::cpu::exl3_supported(el.gu_type)) {   // the trellises plus the non-gated tail at least; alignment slack
+                                                          // past them is the blob's own (the tail stays its final bytes)
+            const uint64_t trellis = kernels::cpu::exl3_matrix_bytes(el.gu_type, g.n_latent, g.n_ff_exp) +
+                                     kernels::cpu::exl3_matrix_bytes(el.d_type, g.n_ff_exp, g.n_latent);
+            if (el.blob_bytes < trellis + 4 * (uint64_t) (g.n_latent + g.n_ff_exp))
+                return fail("experts.layout: a blob is too small for an EXL3 [up | down] expert of the geometry");
+        }
+    }
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {

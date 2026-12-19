@@ -102,14 +102,42 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
         p += al256(rows * (size_t) (n / kHad) * f);
         return r;
     };
+    const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
+    const unsigned ce = (unsigned) cap_entries;
+
+    if (L.relu2_cap > 0.0f) {   // the gateless expert: [w1 (up) | w2 (down)], h = relu2(w1 x) with the cap of the layout,
+                                // its vectors the four of the non-gated tail at the blob's end (L.bytes is the blob's
+                                // true stride; the tail is its final bytes)
+        const ActRef xa = split(c, ne);
+        float* up = (float*) p;
+        p += al256(c * (size_t) nf * f);
+        const ActRef ha = split(c, nf);
+        float* dn = (float*) p;
+        const size_t vec_off = L.bytes - 4 * (size_t) (ne + nf);
+        // grid x = ne / kHad only, so the shared in kernel's matrix index m is always 0: the w1 transform alone.
+        exl3_in_kernel<<<dim3((unsigned) (ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
+                                                                         vec_off, nullptr, ne, nf, (long long) cap_entries);
+        PdlScope pdl(true);
+        RowsArgs a{grp_ptr, grp_start, n_groups, xa, up, 0, 0, (long long) cap_entries, 1, ne, nf};
+        if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), dim3((unsigned) (nf / 16), gy), s, a);
+        else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (nf / 16), gy), s, a);
+        launch_pdl(exl3_mid_relu2_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start,
+                   n_groups, (const float*) up, ha, vec_off, ne, nf, (long long) cap_entries, L.relu2_cap);
+        RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
+        if (cpu::stq_pair_supported(L.d_type)) launch_pair_rows(cpu::stq_pair_n(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
+        else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
+        launch_pdl(exl3_out_relu2_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start,
+                   n_groups, ent_dst, (const float*) dn, out, vec_off, ne, nf);
+        check("exl3_expert_grouped relu2");
+        return;
+    }
+
     const ActRef xa = split(2 * c, ne);
     float* gu = (float*) p;
     p += al256(2 * c * (size_t) nf * f);
     const ActRef ha = split(c, nf);
     float* dn = (float*) p;
     const size_t vec_off = L.bytes - cpu::exl3_vec_bytes(ne, nf);
-    const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
-    const unsigned ce = (unsigned) cap_entries;
 
     exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
                                                                        nullptr, ne, nf, (long long) cap_entries);

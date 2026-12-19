@@ -63,8 +63,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.ex_dst = (int32_t*) a((size_t) P * 4);
     w.ex_tok = (int32_t*) a((size_t) P * 4);
     {
-        bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-        bk::native_expert_gateless(L, g.clamp);
+        const bk::NativeExpertLayout L = expert_layout_for(g);
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
     w.ex_rows = f(P * g.n_latent);

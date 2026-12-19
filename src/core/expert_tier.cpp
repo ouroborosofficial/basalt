@@ -508,6 +508,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
         if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
+        if (el.blob_bytes && kernels::cpu::exl3_supported(el.gu_type)) f.bytes = el.blob_bytes;
         fmt_.push_back(f);
     }
     // v8: a layer whose experts have types of their own gets one format per expert; a uniform model keeps this empty.
@@ -532,6 +533,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 f.up_softcap = el.up_softcap;
                 f.gelu = el.gelu;
                 if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
+                if (el.blob_bytes && kernels::cpu::exl3_supported(gu)) f.bytes = el.blob_bytes;
                 fmt_at_[(size_t) l * (size_t) n_expert_ + (size_t) e] = f;
             }
         }

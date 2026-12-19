@@ -321,7 +321,12 @@ void native_expert_gateless(NativeExpertLayout& L, float cap) {
     L.relu2_cap = cap;
     L.up_off = 0;
     L.down_off = (size_t) L.n_ff * L.up_row;
-    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row + cpu::native_scale_bytes(L.gu_type, L.d_type);
+    // the non-gated EXL3 blob ends on its four fp16 vectors [w1.suh | w1.svh | w2.suh | w2.svh], half the gated tail;
+    // a pack whose blobs carry alignment slack past the trellises has the true stride for L.bytes instead (the tail
+    // stays the blob's final bytes, so the kernels' tail-anchored offsets hold either way)
+    const size_t tail = exl3_family(L.gu_type) ? 4 * (size_t) (L.n_embd + L.n_ff)
+                                               : cpu::native_scale_bytes(L.gu_type, L.d_type);
+    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row + tail;
 }
 
 uint64_t native_expert_stride(int type, uint64_t blob) {
@@ -600,8 +605,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
     if (exl3_family(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
-        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.relu2_cap > 0.0f) {
-            basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, softcap or gateless form",
+        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f) {
+            basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate or softcap form",
                                L.gu_type);
             std::exit(1);
         }

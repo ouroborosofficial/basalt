@@ -4,6 +4,7 @@
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -295,12 +296,18 @@ void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring) {
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
+    const bk::NativeExpertLayout L = expert_layout_for(g_);
+    // the EXL3 kernels read the tokens' float rows; the i-quant ones their q8_1 codes (after the doorbell, which the
+    // CPU waits on)
+    const bool f32 = bk::cpu::exl3_supported(L.gu_type);
+    const void* acts = w.lat;
+    if (!f32) {
+        bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+        acts = w.exq;
+    }
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
-    bk::native_expert_gateless(L, g_.clamp);
     const int pairs = rows * k;
-    bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
+    bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, acts,
                               w.ex_scr, w.ex_rows, stream_);
 }
 
