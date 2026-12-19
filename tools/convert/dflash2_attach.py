@@ -151,8 +151,12 @@ def write_section(path: Path, tensors: dict, out) -> None:
         at += len(blob)
 
 
-def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int) -> dict:
-    """meta.dflash2 for the drafter's file and config, checked against the target's widths."""
+def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int, arch: str = "qwen4exp",
+                   kv: dict | None = None) -> dict:
+    """meta.dflash2 for the drafter's file and config, checked against the target's widths.  arch is the pack's
+    architecture (qwen4exp or mistral5): the conv width, the layer pattern and the target-layer indexing the runtime
+    supports are the architecture's own.  kv is the pack's gguf_kv (the mistral5 target positions derive from its
+    layer pattern)."""
     if cfg.get("architectures") != ["DFlash2DraftModel"]:
         die(f"{path.parent}: config.json is not a DFlash2DraftModel's")
     dc = cfg.get("dflash_config") or {}
@@ -172,15 +176,38 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
         die("the engine runs the drafter's attention without biases or sinks")
     if dc.get("attention_mode", "gqa") != "gqa" or cfg.get("hidden_act", "silu") != "silu":
         die("the engine runs GQA attention and a SiLU MLP")
-    if int(dc.get("conv_kernel_size") or 0) != 2:
-        die("the engine runs two-tap grouped convolutions")
+    conv = int(dc.get("conv_kernel_size") or 0)
     types = cfg.get("layer_types") or []
-    if len(types) != layers or any(t != "sliding_attention" for t in types):
-        die("the engine runs sliding-window layers only")
+    no_rope = sorted(int(x) for x in (cfg.get("no_rope_layers") or []))
+    if arch == "mistral5":
+        # The mistral5 runtime reads the wide-residual readout entering the sparse-attention sublayers: the extractor
+        # the Nano drafter trained on (the splash/nemochonk-taps.patch of its public training pipeline) tapped the
+        # inputs of the sparse sublayers at positions 5, 21, 39 and 57 in the target's 72-sublayer sequence - the 1st,
+        # 3rd, 5th and 7th of the pattern's eight sparse layers - plus the final normed state at 72.  The pack's layer
+        # pattern must agree ('*' marks a sparse-attention sublayer).  The config's own target_layer_ids count the
+        # target's attention blocks, a different indexing; only their number (the fc width) is checked here.
+        if conv != 4:
+            die(f"the mistral5 runtime runs four-tap grouped convolutions, the drafter's are {conv}")
+        if len(types) != layers or types[:-1] != ["sliding_attention"] * (layers - 1) or types[-1] != "full_attention":
+            die("the mistral5 runtime runs sliding-window layers with one full-attention last layer")
+        if no_rope != [layers - 1]:
+            die(f"the mistral5 runtime expects the full-attention last layer rope-free, no_rope_layers is {no_rope}")
+        pat = kv.get("mistral5.layer_pattern") or ""
+        sparse = [i for i, ch in enumerate(pat) if ch == "*"]
+        if len(pat) != 72 or sparse != [5, 12, 21, 30, 39, 48, 57, 64]:
+            die(f"the pack's layer pattern does not place sparse attention at the positions the drafter trained on: {sparse}")
+        if len(dc.get("target_layer_ids") or []) != 5:
+            die("the drafter reads five taps; the mistral5 runtime feeds it five")
+        targets = [5, 21, 39, 57, len(pat)]
+    else:
+        if conv != 2:
+            die("the engine runs two-tap grouped convolutions")
+        if len(types) != layers or any(t != "sliding_attention" for t in types):
+            die("the engine runs sliding-window layers only")
+        targets = [int(x) for x in dc["target_layer_ids"]]
+        if not targets or any(not 0 <= t < n_layers - 1 for t in targets):
+            die(f"target layers {targets} do not fit the target's {n_layers} layers")
     theta = rope_theta(cfg)
-    targets = [int(x) for x in dc["target_layer_ids"]]
-    if not targets or any(not 0 <= t < n_layers - 1 for t in targets):
-        die(f"target layers {targets} do not fit the target's {n_layers} layers")
     head, base = read_header(path)
     tensors = {}
     for name, t in head.items():
@@ -195,16 +222,21 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
         die(f"{path} lacks drafter tensors: {', '.join(missing[:6])}{' ...' if len(missing) > 6 else ''}")
     if tensors["fc.weight"]["shape"] != [H, H * len(targets)]:
         die(f"fc.weight is {tensors['fc.weight']['shape']}, expected [{H}, {H * len(targets)}]")
-    return {
+    rec = {
         "section": SECTION, "format": "tensors", "layers": layers,
         "block": int(dc.get("block_size") or cfg["block_size"]), "mask_token_id": int(dc["mask_token_id"]),
         "target_layers": targets, "window": int(cfg["sliding_window"]), "causal": bool(cfg.get("is_causal", False)),
         "heads": int(cfg["num_attention_heads"]), "kv_heads": int(cfg["num_key_value_heads"]),
         "head_dim": int(cfg["head_dim"]), "ff": int(cfg["intermediate_size"]),
         "rope_theta": theta, "eps": float(cfg.get("rms_norm_eps", 1e-6)),
-        "conv_group": int(dc["conv_group_size"]), "rank": int(dc["selector_rank"]), "top_k": int(dc["selector_top_k"]),
+        "conv_group": int(dc["conv_group_size"]), "conv_kernel": conv,
+        "rank": int(dc["selector_rank"]), "top_k": int(dc["selector_top_k"]),
         "tensors": {k: v for k, v in tensors.items() if k in want},
     }
+    if arch == "mistral5":
+        rec["layer_types"] = types
+        rec["no_rope_layers"] = no_rope
+    return rec
 
 
 def add_dflash2(a, source_record=None) -> None:
@@ -220,13 +252,18 @@ def add_dflash2(a, source_record=None) -> None:
     m = ModelFile(str(pack))
     meta = json.loads(m.read("meta"))
     kv = meta.get("gguf_kv") or {}
-    if kv.get("general.architecture") != "qwen4exp":
-        die(f"{pack} is no qwen4exp pack")
+    arch = kv.get("general.architecture")
+    if arch == "qwen4exp":
+        hidden, n_layers = int(kv["qwen4exp.embedding_length"]), int(kv["qwen4exp.block_count"])
+        vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))
+    elif arch == "mistral5":
+        hidden, vocab = int(kv["mistral5.embedding_length"]), int(kv["mistral5.vocab_size"])
+        n_layers = len(kv.get("mistral5.layer_pattern") or "")
+    else:
+        die(f"{pack} is no qwen4exp or mistral5 pack")
     if SECTION in m.names() or meta.get("dflash2"):
         die(f"{pack} has a block drafter already")
-    vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))
-    rec = dflash2_record(src, json.loads(cfg_path.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
-                         int(kv["qwen4exp.block_count"]))
+    rec = dflash2_record(src, json.loads(cfg_path.read_text()), hidden, vocab, n_layers, arch, kv)
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     with staged_file(pack.parent, ".dflash2-") as tmp:
