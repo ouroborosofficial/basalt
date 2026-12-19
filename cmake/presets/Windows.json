@@ -6,7 +6,7 @@
       "displayName": "Release (Visual Studio)",
       "description": "The newest Visual Studio installed, with the CUDA toolkit CUDA_PATH names: no Developer prompt needed",
       "binaryDir": "${sourceDir}/build",
-      "toolset": { "value": "cuda=$env{CUDA_PATH}", "strategy": "set" }
+      "toolset": { "value": "cuda=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0", "strategy": "set" }
     }
   ],
   "buildPresets": [
