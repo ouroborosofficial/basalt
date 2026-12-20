@@ -56,7 +56,7 @@ basalt.exe serve --config production.json
     {
       "model": "C:/models/basalt-upstream/Mistral-5-Nano-Preview-EXL3.basalt",
       "alias": "nemochonk-95b-exl3",
-      "kv": "fp8",
+      "kv": "nvfp4",
       "max-context": 262144,
       "max-running": 4,
       "spec": 4,
@@ -70,8 +70,14 @@ basalt.exe serve --config production.json
 Notes on the knobs:
 
 - `spec` is a **depth**: 0 disables drafting, 4 is the useful default. spec=1 is nearly worthless.
-- `kv`: upstream supports fp8/int8 only. fp8 at 262k context is the memory watch-item — keep
-  `vram-reserve-mib 2048`.
+- `kv`: this branch adds **nvfp4** (Hadamard-turned, 288 B/row vs fp8's 528) to upstream's fp8/int8.
+  Measured on this host, same build, alternating boots: KV pool 2454 → 1974 MiB at 262k context,
+  the auto-sized expert cache absorbing the freed memory as **+8 hot experts per layer** (85 → 93 of 512),
+  hit rate +2.4 points, decode and prefill speeds unchanged — attention rows are ~0.1% of per-token
+  memory traffic next to the experts, so the win is capacity, not speed. The measured quality cost is
+  small but real (+0.0045 mean KLD on the smoke slice of the upstream quality suite, consistent with
+  upstream's own +0.0051 paired measurement of the same format on the MXFP4 pack). fp8 remains the
+  quality-first choice; nvfp4 is the capacity choice — longest contexts, most concurrent slots.
 - `max-running 4` is conservative; the binding constraint is KV memory, not experts.
 
 ### Pack splicing (what we actually did)
@@ -102,12 +108,30 @@ the bf16 rounding is load-bearing (the model trained against it).
   against the format's double-precision decoder on real pack blobs; end-to-end greedy serving
   reproduces the reference engine's outputs.
 
+## Minimum hardware — read before you download 42 GB
+
+Measured on the reference host; "minimum" below means it boots and serves, not that it is fast.
+
+| resource | production | hard floor | why |
+|---|---:|---:|---|
+| RAM | 62 GiB | **~40 GiB** | the cold-expert pool is **32.9 GiB of pinned RAM** at full residency — plus the OS. 48 GiB is the realistic workstation minimum, 64 comfortable |
+| VRAM | 16 GiB | **~8 GiB (est.)** | dense trunk 4.3 GiB is non-negotiable; KV pool scales with `max-context` (2.0 GiB at 262k nvfp4, ~0.5 at 64k); everything left becomes the expert cache, and less cache = more CPU compute = slower |
+| CPU | Ryzen 9 9950X3D | AVX-512 class | the CPU pool evaluates RAM-resident experts in parallel with the GPU — it is part of the serving system, not a fallback |
+| SSD | NVMe | NVMe | the 35.3 GB expert pool file is memory-mapped; cold start reads it once |
+
+**Can it run on 32 GB RAM? No — not at interactive speed.** The pinned expert pool alone is larger
+than 32 GB. `--resident-budget-gib` can cap RAM residency and stream the overflow from SSD, but a
+decode token touches ~232 expert lookups across 29 layers; once a meaningful share of those reads
+hit even a fast NVMe, decode collapses to single-digit tok/s. 32 GB RAM hosts should look at the
+Qwen4-35B recipe instead — it is the smaller-memory tier of the two.
+
 ## Honest limitations
 
 - This is the quality-per-memory play. A 35B-class NVFP4 model is still ~2× faster at concurrency on
   the same box, and prefill-hungry agentic traffic is better served there (22k tok/s ingestion).
   nemochonk-EXL3 is the smarter-per-gigabyte tier (AA intelligence 33–36 vs 24–25).
-- KV cache is fp8 (no q4 upstream) — full 262k-context multi-slot memory pressure is unmeasured.
+- nvfp4 KV carries the small measured quality cost above; fp8 stays available and is the default in
+  upstream's own posture.
 - GSM8K/HumanEval regression on this exact stack is pending; the fork evaluation of the same quant
   was GSM8K 98.0%.
 - The MTP drafter shares the trunk expert machinery — works, but draft acceptance on agentic code
