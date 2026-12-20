@@ -4,7 +4,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
-#include "fwht256.cuh"
+#include "basalt/kernels/fwht256.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

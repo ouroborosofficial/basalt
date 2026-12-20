@@ -14,7 +14,7 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"
-#include "fwht256.cuh"
+#include "basalt/kernels/fwht256.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
