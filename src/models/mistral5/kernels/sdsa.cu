@@ -2,6 +2,8 @@
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/fwht256.cuh"
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "sdsa_attend.cuh"
 #include "sdsa_topk.cuh"
@@ -100,6 +102,67 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
                                 const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
     bk::pdl_wait();
     kv_store_stage(k, v, ld, pos, cache, cs, fmt);
+}
+
+// NVFP4, block per row: warp 0 the key, warp 1 the value. Lane holds elements 32 j + lane, the warp turns them by the
+// normalized Hadamard in registers (the quantize grid's outliers spread over the group); group 2j + (lane >> 4) is the
+// 16 consecutive lanes' elements [32j + 16 (lane >> 4), +16), byte-packed in position order by the even lanes.
+__device__ void kv_store_nv4_part(const float* __restrict__ src, uint8_t* __restrict__ part, uint8_t* __restrict__ scales,
+                                  int lane) {
+    float x[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) x[j] = src[32 * j + lane];
+    bk::fwht256_regs(x, lane, 0.0625f);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float a = bk::kv4_amax16(x[j]);
+        const uint32_t sb = bk::kv4_group_scale(a);
+        const float s = bk::kv4_e4m3_value(sb);
+        const uint32_t code = bk::kv4_group_code(x[j], s);
+        const uint32_t next = __shfl_down_sync(0xffffffffu, code, 1);
+        if ((lane & 1) == 0) part[16 * j + (lane >> 1)] = (uint8_t) (code | (next << 4));
+        if ((lane & 15) == 0) scales[2 * j + (lane >> 4)] = (uint8_t) sb;
+    }
+}
+
+// Every vector of the row turns the same way, warp per vector strided: the query heads (qrot, ldq apart, in place) then
+// the key and value, which quantize after their turn. heads + 2 vectors over the block's 8 warps.
+__global__ void kv_store_nvfp4_kernel(float* __restrict__ qrot, int64_t ldq, int heads, const float* __restrict__ k,
+                                      const float* __restrict__ v, int64_t ld, const int32_t* __restrict__ pos,
+                                      uint8_t* __restrict__ cache, int64_t cs) {
+    bk::pdl_wait();
+    const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nv = heads + 2;
+    for (int vec = w; vec < nv; vec += 8) {
+        if (vec < heads) {
+            float* qv = qrot + (size_t) r * ldq + (size_t) vec * kSdsaHeadDim;
+            float x[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] = qv[32 * j + lane];
+            bk::fwht256_regs(x, lane, 0.0625f);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qv[32 * j + lane] = x[j];
+        } else {
+            uint8_t* row = cache + (size_t) pos[r] * cs;
+            const int side = vec - heads;   // 0 the key, 1 the value
+            const float* src = (side == 0 ? k : v) + (size_t) r * ld;
+            kv_store_nv4_part(src, row + side * kNv4PartBytes, row + 2 * kNv4PartBytes + side * kNv4Groups, lane);
+        }
+    }
+}
+
+// Warp per vector: the lane's 8 strided values turn in registers, in place.
+__global__ void fwht_rows_kernel(float* __restrict__ data, int64_t ld, int vectors, int rows) {
+    const int64_t v = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (v >= (int64_t) vectors * rows) return;
+    const int lane = threadIdx.x & 31;
+    float* vec = data + (v / vectors) * ld + (v % vectors) * (int64_t) kSdsaHeadDim;
+    float x[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) x[j] = vec[32 * j + lane];
+    bk::fwht256_regs(x, lane, 0.0625f);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) vec[32 * j + lane] = x[j];
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
@@ -507,9 +570,9 @@ template <bool Q8>
 __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __restrict__ pos, int heads, int top_k,
                                                              int chunks, const Part* __restrict__ parts,
                                                              const float* __restrict__ outs, float* __restrict__ out,
-                                                             bk::Q81Fm* __restrict__ out_q8, int r0) {
+                                                             bk::Q81Fm* __restrict__ out_q8, int r0, int turn) {
     bk::pdl_wait();
-    merge_stage<Q8>(pos, heads, top_k, chunks, parts, outs, out, out_q8, r0);
+    merge_stage<Q8>(pos, heads, top_k, chunks, parts, outs, out, out_q8, r0, turn);
 }
 
 int attn_chunks(int top_k, int64_t max_keys) {
@@ -592,21 +655,39 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                 bk::launch_pdl(attend_kernel<KvFmt::Bf16>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
                                scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
                 break;
+            case KvFmt::Nvfp4:
+                bk::launch_pdl(attend_kernel<KvFmt::Nvfp4>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
+                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                break;
         }
         const dim3 mgrid((unsigned) heads, (unsigned) n);
         bk::launch_pdl(merge_kernel<Q8>, mgrid, dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts, outs, out,
-                       out_q8, r0);
+                       out_q8, r0, c.fmt == KvFmt::Nvfp4 ? 1 : 0);
     }
     check(Q8 ? "sdsa_attend_q8_1" : "sdsa_attend");
 }
 
 }  // namespace
 
-void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
+void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
+              float* qrot, int64_t ldq, int qheads) {
     if (rows <= 0) return;
-    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
-                   (int) c.fmt);
+    if (c.fmt == KvFmt::Nvfp4) {
+        bk::launch_pdl(kv_store_nvfp4_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, qrot, ldq, qheads, k, v, ld,
+                       pos, c.kv, kv_stride(c));
+    } else {
+        bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
+                       (int) c.fmt);
+    }
     check("kv_store");
+}
+
+void sdsa_fwht_rows(float* data, int64_t ld, int vectors, int rows, void* stream) {
+    if (rows <= 0 || vectors <= 0) return;
+    const int64_t total = (int64_t) vectors * rows;
+    bk::launch_pdl(fwht_rows_kernel, dim3((unsigned) ((total + 7) / 8)), dim3(256), 0, (cudaStream_t) stream, data, ld,
+                   vectors, rows);
+    check("sdsa_fwht_rows");
 }
 
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
@@ -717,7 +798,13 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
             attend_rows_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
                                                                                       c.kv, cs, out, 0);
             break;
+        case KvFmt::Nvfp4:
+            attend_rows_kernel<KvFmt::Nvfp4><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                                       c.kv, cs, out, 0);
+            break;
     }
+    // the whole-row kernel has no merge stage: the turned output turns back beside it, rows of heads x 256 contiguous
+    if (c.fmt == KvFmt::Nvfp4) sdsa_fwht_rows(out, (int64_t) heads * kSdsaHeadDim, heads, rows, stream);
     check("sdsa_attend_rows");
 }
 
