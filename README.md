@@ -1,8 +1,13 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-> **Fork branch `mistral5-exl3`**: EXL3 expert support for Mistral 5 Nano, including the non-gated relu²
-> variant — run a 95B-class MoE at 100-230 tok/s on a single 16 GB GPU with cold experts in system RAM.
-> Recipe, numbers and format documentation: [docs/mistral5-exl3-16gb-recipe.md](docs/mistral5-exl3-16gb-recipe.md).
+> **Fork branch `mistral5-nvfp4-kv`**: two 16 GB GPU recipes and the engine work behind them —
+>
+> - **Mistral 5 Nano EXL3**: a 95B-class MoE at 100-230 tok/s on one 16 GB GPU, cold experts in system
+>   RAM — [docs/mistral5-exl3-16gb-recipe.md](docs/mistral5-exl3-16gb-recipe.md)
+> - **Qwen4-35B-A3B**: 300-850 tok/s agentic decode with vision and video — community-bench verified —
+>   [docs/qwen4-16gb-recipe.md](docs/qwen4-16gb-recipe.md)
+> - plus EXL3 expert support (non-gated relu² included) and Hadamard-turned NVFP4 KV cache for
+>   mistral5, parity-verified and measured.
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
