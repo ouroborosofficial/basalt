@@ -1,13 +1,10 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-> **Fork branch `mistral5-nvfp4-kv`**: two 16 GB GPU recipes and the engine work behind them —
+> **Updated on branch [`mistral5-v011-exl3-nvfp4`](https://github.com/ouroborosofficial/basalt/tree/mistral5-v011-exl3-nvfp4) (Basalt `v0.11.0+`):**
 >
-> - **Mistral 5 Nano EXL3**: a 95B-class MoE at 100-230 tok/s on one 16 GB GPU, cold experts in system
->   RAM — [docs/mistral5-exl3-16gb-recipe.md](docs/mistral5-exl3-16gb-recipe.md)
-> - **Qwen4-35B-A3B**: 300-850 tok/s agentic decode with vision and video — community-bench verified —
->   [docs/qwen4-16gb-recipe.md](docs/qwen4-16gb-recipe.md)
-> - plus EXL3 expert support (non-gated relu² included) and Hadamard-turned NVFP4 KV cache for
->   mistral5, parity-verified and measured.
+> - **Mistral 5 Nano Heretic EXL3 (`v0.11.0+`)**: 95B MoE + Pixtral vision at **183–220 tok/s** decode (structured answer phase **270–302**), **~3.7k tok/s** prefill (+112% vs v0.9), **512K lossless FP8 context** (needle verified @ **449K** at **145.5 tok/s**), zero refusals — [docs/mistral5-exl3-16gb-recipe.md](https://github.com/ouroborosofficial/basalt/blob/mistral5-v011-exl3-nvfp4/docs/mistral5-exl3-16gb-recipe.md)
+> - **Qwen4-35B-A3B**: 300–810 tok/s agentic decode with vision and video — [ouroborosofficial/qwen4-35b-16gb-recipe](https://github.com/ouroborosofficial/qwen4-35b-16gb-recipe) ([local copy](docs/qwen4-16gb-recipe.md))
+> - *(This older `mistral5-nvfp4-kv` branch is the v0.9 base; build from [`mistral5-v011-exl3-nvfp4`](https://github.com/ouroborosofficial/basalt/tree/mistral5-v011-exl3-nvfp4) for v0.11+ speeds.)*
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark

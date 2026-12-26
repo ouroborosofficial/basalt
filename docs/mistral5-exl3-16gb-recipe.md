@@ -1,138 +1,123 @@
-# Recipe: a 95B-class MoE on a 16 GB GPU — Mistral 5 Nano with EXL3 experts
+# Recipe: Mistral 5 Nano (95B-A7B) Heretic EXL3 on a Single 16 GB GPU — Basalt v0.11+
 
-This branch (`mistral5-exl3` of the ouroborosofficial fork) adds EXL3 expert support to Basalt's mistral5
-model, including the non-gated relu² variant that production NemoChonk-95B quantization uses. It is what
-lets a **95B-parameter mixture-of-experts model run at interactive speed on a single 16 GB consumer GPU
-with system RAM holding the cold experts** — no multi-GPU, no cloud.
+**Branch [`mistral5-v011-exl3-nvfp4`](https://github.com/ouroborosofficial/basalt/tree/mistral5-v011-exl3-nvfp4)** rebases our type-166 gateless `relu²` EXL3 expert port and Hadamard NVFP4 KV cache onto **upstream Basalt `v0.11.0+`** (`6a6f26df2`), plus a gateless EXL3 scratch fix (`-41%` scratch VRAM) and `moe_sort`-backed `16K` prefill slicing.
 
-Validated on an RTX 5080 (16 GB) + 64 GB RAM, Windows 11, 2026-12-19.
+Combined with a surgical **Heretic abliteration splice** (only the 53 dense write-back matrices modified; all `512×28` routed experts, Pixtral vision, and MTP drafter bit-identical), a **95B-parameter MoE with vision and 512K lossless FP8 context** runs at **180–220+ tok/s decode** and **~3.7k tok/s prefill** on a single 16 GB Blackwell GPU + 64 GB system RAM — even on a **PCIe 4.0 x16 riser**.
 
 ## Numbers first
 
-| measure | this recipe | notes |
-|---|---:|---|
-| decode, spec depth 4, solo | **228.8 tok/s** | MTP drafting, repetitive-text workload |
-| decode raw, solo | 119.2 tok/s | no speculation |
-| prefill | **~1625 tok/s** | EXL3 density halves the PCIe streaming that dominates prefill |
-| decode during a 32k prefill | 240–390 chars/s | **zero starvation** — the multi-client point |
-| 4-way concurrent | ~50 tok/s per slot, ~196 aggregate | uniform across slots |
-| model footprint | 42.6 GiB pack | ~13.3 GiB on card, rest in RAM, nothing on SSD |
+Measured 2026-12-26 on **RTX 5080 16 GB (PCIe 4.0 x16 riser)** + **Ryzen 9 9950X3D (16C/32T AVX-512 VNNI)** + **64 GB DDR5-6000** (`61.6 GiB` usable), Windows 11, single stream (`max-running: 1`), `vision: dynamic`, `spec: 4`, `vram-reserve-mib: 512`, `reasoning_effort: low`. Decode rows are medians of 3 unique-prompt runs (`320` completion tokens each).
 
-Reference points on the same machine: the pre-migration fork engine decoded at ~104 raw/~140 spec with
-412 tok/s prefill and decode starvation during any concurrent prefill. A 35B-A3B dense-ish MoE
-(Qwen4 NVFP4) is still ~2× faster at concurrency — this recipe is the *quality-per-memory* play, not the
-throughput one.
+| Metric | `v0.9` Baseline (`262K nvfp4`) | **`v0.11.0+` Heretic EXL3 (`512K fp8`)** | Gain |
+|---|---:|---:|---:|
+| **Decode — conversational (`temp=1.0`)** | 144.7 tok/s | **182.5 tok/s** | **+26.1%** |
+| **Decode — prose (`temp=1.0`)** | 147.5 tok/s | **183.6 tok/s** | **+24.5%** |
+| **Decode — structured JSON / code (`temp=1.0`)** | 176.9 tok/s | **208.0 tok/s** *(answer phase 270–302)* | **+17.6%** |
+| **Decode — greedy structured (`temp=0.0`)** | 192.5 tok/s | **219.9 tok/s** *(peaks 250–302)* | **+14.2%** |
+| **Prompt prefill (10.4K unique / 449K sustained)** | 1,754 tok/s | **3,643 / 3,727 tok/s** | **+108–112% (>2.1×)** |
+| **Context window & KV precision** | 262,144 (`nvfp4`, `+0.0045` KLD) | **524,288** (**lossless `fp8`**, `0.000` KLD) | **2× ctx + lossless KV** |
+| **Deep-context decode & needle @ 449,135 tok** | N/A (>262K) | **145.5 tok/s** — **needle FOUND** (`121.8 s` ingest) | Faster @ 449K than `v0.9` @ 0 |
+| **Vision (`image_url`, 4-quadrant PNG)** | OK (`1.53 s`, post-vis 133.3) | **OK (`1.30 s`, post-vis 164.4 tok/s)** | **+23.3%** post-vision |
+| **Refusals (5-prompt compliance suite)** | Heavy base refusals | **0 / 5 refusals** (`186–231 tok/s`) | Zero preachiness |
+| **Footprint (loaded, idle)** | 42.57 GiB pack · 14.0 GiB VRAM | **41.84 GiB pack · 14.95 GiB VRAM (`1.03 GiB` free) · 37.5 GiB RAM** | Fits 64 GB RAM cleanly |
 
-## Why it works
+> **Why EXL3 (`41.84 GiB`) beats native MXFP4 (`55.15 GiB`) on a 64 GB RAM box:** Native MXFP4 requires `46.3 GiB` RAM for experts + `3.11 GiB` staged vision + `1.5–2.0 GiB` embeddings = **`~51 GiB` pinned RAM**, leaving almost nothing for the OS/agents on a `61.6 GiB` host and risking SSD spill. EXL3 `3.12 bpw` cuts expert RAM to **`32.90 GiB`** (`37.5 GiB` total with vision), packs **`133/512` experts/layer (`26%`)** into 16 GB VRAM (up to `245/512` on the MTP drafter layer), and leaves `~15 GiB` of host RAM free.
 
-Mistral 5 Nano is a 512-expert-per-layer MoE with ~7B active parameters. The dense trunk and the hot
-experts fit in 16 GB easily — the problem is the ~30+ GiB of cold experts. The architecture that makes
-it interactive:
+## Downloads & Pack Setup
 
-1. **EXL3 trellis quantization of the experts** (type 166 = K=3, non-gated relu² experts,
-   768×4096 geometry): ~2.3 MiB per expert instead of ~3.5 MiB MXFP4 — more experts on card, less RAM
-   traffic, less PCIe streaming at prefill.
-2. **The CPU pool evaluates RAM-resident experts in parallel with GPU compute** instead of streaming
-   them over PCIe at use time. An AVX-512 host CPU chews through the trellis rows while the GPU runs
-   the mixer, shared experts, and the on-card experts. Cold-expert latency hides almost entirely.
-3. **Dynamic LRU expert cache** moves hot experts onto the card as traffic shifts.
-4. **Upstream v0.9 scheduler**: prefill no longer starves decode — concurrent clients stay interactive
-   during someone else's 32k-token ingestion.
+1. **Base EXL3 pack (non-abliterated, `42.57 GiB`):**
+   [`ouroborosofficial/nemochonk-nano-95b`](https://huggingface.co/ouroborosofficial/nemochonk-nano-95b) — `Mistral-5-Nano-Preview-EXL3.basalt` (`turboderp` `sc_3.12bpw` EXL3 type-166 experts, GSM8K 98.0% validated on the original EXL3 port).
+2. **Surgical Heretic abliteration (optional, recommended — saves downloading 55 GiB):**
+   [`synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) only modifies **53 dense write-back matrices** in blocks `11..31`, leaving all `512×28` routed experts, Pixtral vision, embeddings, `lm_head`, and the MTP drafter bit-for-bit untouched.
+   [`tools/splice_heretic_exl3.py`](../tools/splice_heretic_exl3.py) fetches *only* the verified `8.899 GiB` `gguf` section from [`L3Digital/NemoChonk-Nano-95B-A7B-Heretic-Basalt`](https://huggingface.co/L3Digital/NemoChonk-Nano-95B-A7B-Heretic-Basalt) via HTTP range requests, verifies SHA-256 and runs a 1,048-tensor diff audit (`995` bit-identical, `53` modified, `0` vision/MTP/head changes), and splices it onto your EXL3 experts in ~5 minutes:
 
-## Using it
+   ```sh
+   python tools/splice_heretic_exl3.py \
+     --base /path/to/Mistral-5-Nano-Preview-EXL3.basalt \
+     --out  /path/to/Mistral-5-Nano-Heretic-EXL3.basalt
+   ```
 
-You need: a basalt pack whose expert tensors are EXL3 type-166 (non-gated relu², gate/up fused as one
-w1 matrix) — either converted per the EXL3 format or spliced as below — and this branch built per
-`docs/building.md` (Windows + CUDA 13 + MSVC here; Linux works too).
+## Build & Serve
 
+Build branch `mistral5-v011-exl3-nvfp4` per [`docs/building.md`](building.md) (Blackwell `sm_120`, CUDA 13.0+, MSVC 2022 / GCC 13+, `uv sync`):
+
+```sh
+git clone -b mistral5-v011-exl3-nvfp4 https://github.com/ouroborosofficial/basalt
+cd basalt
+cmake --preset release -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build --preset release --target basalt basalt-vision
+uv sync
 ```
-basalt.exe serve --config production.json
-```
+
+Production config (`basalt_config.json`):
 
 ```json
 {
   "version": 2,
   "models": [
     {
-      "model": "C:/models/basalt-upstream/Mistral-5-Nano-Preview-EXL3.basalt",
+      "model": "/path/to/Mistral-5-Nano-Heretic-EXL3.basalt",
       "alias": "nemochonk-95b-exl3",
-      "kv": "nvfp4",
-      "max-context": 262144,
-      "max-running": 4,
+      "kv": "fp8",
+      "max-context": 524288,
+      "vision": "dynamic",
+      "max-running": 1,
       "spec": 4,
-      "vram-reserve-mib": 2048
+      "vram-reserve-mib": 512
     }
   ],
   "server": { "port": 8080 }
 }
 ```
 
-Notes on the knobs:
+```sh
+./bin/basalt serve --config basalt_config.json
+```
 
-- `spec` is a **depth**: 0 disables drafting, 4 is the useful default. spec=1 is nearly worthless.
-- `kv`: this branch adds **nvfp4** (Hadamard-turned, 288 B/row vs fp8's 528) to upstream's fp8/int8.
-  Measured on this host, same build, alternating boots: KV pool 2454 → 1974 MiB at 262k context,
-  the auto-sized expert cache absorbing the freed memory as **+8 hot experts per layer** (85 → 93 of 512),
-  hit rate +2.4 points, decode and prefill speeds unchanged — attention rows are ~0.1% of per-token
-  memory traffic next to the experts, so the win is capacity, not speed. The measured quality cost is
-  small but real (+0.0045 mean KLD on the smoke slice of the upstream quality suite, consistent with
-  upstream's own +0.0051 paired measurement of the same format on the MXFP4 pack). fp8 remains the
-  quality-first choice; nvfp4 is the capacity choice — longest contexts, most concurrent slots.
-- `max-running 4` is conservative; the binding constraint is KV memory, not experts.
+*(Note: on Windows, keep the 7 FFmpeg shared DLLs beside `basalt-vision.exe` if you also serve Qwen4 video from the same `bin/` directory; Mistral 5 itself is image-only via Pixtral.)*
 
-### Pack splicing (what we actually did)
+## Why `v0.11.0+` + These Patches Are This Much Faster
 
-The production pack was **spliced**: the dense trunk of an upstream-mistral5 MXFP4 conversion plus the
-type-166 expert sections transplanted byte-verbatim from a fork-format pack (the expert blob layout is
-upstream-native already — the fork never invented it). The splice tool and the byte-map documentation
-live outside this repo (`nemochonk-work/exl3-work/convert/`); if there is interest we can upstream it.
+1. **Upstream Basalt `v0.11.0+` one-card leaps:**
+   - **AVX-512 VNNI 512-bit EXL3 CPU decode** (`f194be788`) directly accelerates RAM-resident experts on Zen 5 / AVX-512 CPUs.
+   - **Blackwell `cp.async.cg` `mul1` band-pair EXL3 kernel + `nb=6` dispatch** (`27812f15e`) matches Mistral 5's `768 -> 4096 -> 768` latent geometry directly (`768 / 128 = 6`).
+   - **2-stage output head (`#4079`):** a 240 MiB 2-bit screen cuts `lm_head` bandwidth on single-slot decode (`min_p >= 0.001` with `top_p = 1.0`).
+   - **SM120 Tensor Core sparse attention (`#3827`, `sdsa_attend_tc.cuh`)** + TMA dense prompt products + 256B-aligned dense arena.
+   - **Single-slot KV-tail lending (`#3741`) & 32-row lookup verify:** KV space above 32K automatically holds extra GPU expert copies until context actually grows past 32K — making **512K lossless `fp8` KV** free during `0–32K` work (`133/512` experts/layer on GPU, weighted up to `182` on early layers and `245` on the MTP drafter).
+2. **Gateless EXL3 scratch & `moe_sort` prefill slicing (`f6527a429`):**
+   - `native_expert_scratch_bytes` previously allocated `2×` gated buffers for gateless `relu²` experts; fixing it cuts EXL3 scratch by **41%** (`+119 MiB` free VRAM headroom).
+   - Replacing `moe_plan` (`kPlanMaxPairs = 4096`, `409`-row slices) in `PromptPath::experts()` with the already-allocated `moe_sort` (`16K`-entry slices, `1,638` rows) unlocks `exl3_mul1_bands_kernel`'s `b1 - b0 == 1` SMEM `W_up` weight reuse across multi-chunk passes and cuts `W_down` VRAM re-reads `4×`, lifting prefill from `1,754` (`v0.9`) → `3,432` (`v0.11` 4K) → **`3,643–3,727 tok/s`** (`+112%`) while keeping `~610 MiB` scratch small enough for 450K+ prompt ingestion.
 
-## The blob format, for implementers
+## Measured A/B Sweep Summary (2026-12-26)
 
-Each non-gated type-166 expert blob: `[w1.trellis | w2.trellis | mul1×2, pad | vector tail]` where the
-tail is the final 4·(n_embd+n_ff) bytes (19,456 B at 768×4096) holding four fp16 vectors in the order
-`[w1.suh(n_embd) | w1.svh(n_ff) | w2.suh(n_ff) | w2.svh(n_embd)]`. The tail anchors at
-`blob + slot_stride − tail_bytes` — blobs may carry alignment slack before the tail, so exact-fit
-geometry misanchors it. Activation: `c = bf16_rtne(clamp·tanh(uv/clamp)); h = max(c,0)²`, clamp 16.0 —
-the bf16 rounding is load-bearing (the model trained against it).
+Every knob was swept 1-variable-at-a-time on the same host (`vision: dynamic`, `max-running: 1`, `spec: 4`):
 
-## What had to change (the port, commit `64e6db0`)
+| Config tested | Conv | Struct | Prose | Greedy | Prefill (10.4K) | Free VRAM | Decision |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `v0.9` old prod (`mr2, r2048, 262K nvfp4`) | OOM | OOM | OOM | OOM | OOM | — | Old `r2048` exhausted expert-tier VRAM |
+| `v0.9` baseline (`mr1, r512, 262K nvfp4`) | 144.7 | 176.9 | 147.5 | 192.5 | 1,754 | 1,953 MiB | Baseline |
+| `v0.11+` (`262K nvfp4, r512`, 4K slice) | 183.1 | 214.5 | 178.9 | 221.5 | 3,396 | 841 MiB | Pure engine leap (`+26%` conv, `+94%` pp) |
+| `v0.11+` (`512K fp8, r512`, 4K slice) | 180.5 | 206.1 | 179.4 | 226.3 | 3,432 | 920 MiB | **Keep** — 2× ctx free + lossless `fp8` TC attn |
+| `v0.11+` (`512K nvfp4, r512`, 4K slice) | 182.6 | 205.1 | 178.5 | 218.3 | 3,388 | 852 MiB | Reject — only +1 expert/layer, `+0.0045` KLD |
+| `v0.11+` (`512K fp8, kv-resident=host`) | 174.6 | 204.2 | 175.9 | 182.3 | 3,381 | 700 MiB | Reject — slower conv/greedy |
+| `v0.11+` (`512K fp8, r384`) | 189.4 | 193.0 | 179.7 | 218.2 | 3,398 | 863 MiB | Reject — inside noise, less desktop/vision margin |
+| `v0.11+` (`512K fp8, pool-workers 12 / 16 / 24`) | 178.7 / 175.6 / 173.2 | 196.9 / 193.9 / 191.9 | 180.7 / 176.5 / 176.5 | 225.3 / 217.1 / 221.5 | ~3,426 | ~1,013 MiB | Reject — auto `15` (`16 - 1`) wins on 9950X3D |
+| **`v0.11+` final (`512K fp8, r512, moe_sort 16K`)** | **182.5** | **208.0** | **183.6** | **219.9** | **3,643** *(3,727 @ 449K)* | **1,039 MiB** | **Production winner** (32K/49K slices plateaued at 3,703 for 2× scratch) |
 
-- mistral5 hardcoded MXFP4 (type 39) in six places — layer-type plumbing generalized.
-- GPU: non-gated relu² mid/out grouped kernels added; the vector tail anchored at the true blob stride;
-  prefill slices prompt chunks through the grouped machinery.
-- CPU pool: **the non-gated tail positions** — upstream's gateless CPU path was untested dead code
-  assuming the gated six-vector layout. The split pool path (prep, rows, finish, down-prep) branches
-  on `relu2_cap`; the activation carries the bf16 rounding.
-- Validation: GPU kernel rel ~1e-4 and CPU pipeline rel ~1e-3 (intrinsic chained int16 noise envelope)
-  against the format's double-precision decoder on real pack blobs; end-to-end greedy serving
-  reproduces the reference engine's outputs.
+*(Note: `--kv nvfp4` remains supported on this branch for multi-slot / >512K capacity-bound setups where saving ~30% KV footprint matters more than FP8 Tensor Core sparse attention.)*
 
 ## Minimum hardware — read before you download 42 GB
 
-Measured on the reference host; "minimum" below means it boots and serves, not that it is fast.
-
-| resource | production | hard floor | why |
+| Resource | Reference host | Hard floor | Why |
 |---|---:|---:|---|
-| RAM | 62 GiB | **~40 GiB** | the cold-expert pool is **32.9 GiB of pinned RAM** at full residency — plus the OS. 48 GiB is the realistic workstation minimum, 64 comfortable |
-| VRAM | 16 GiB | **~8 GiB (est.)** | dense trunk 4.3 GiB is non-negotiable; KV pool scales with `max-context` (2.0 GiB at 262k nvfp4, ~0.5 at 64k); everything left becomes the expert cache, and less cache = more CPU compute = slower |
-| CPU | Ryzen 9 9950X3D | AVX-512 class | the CPU pool evaluates RAM-resident experts in parallel with the GPU — it is part of the serving system, not a fallback |
-| SSD | NVMe | NVMe | the 35.3 GB expert pool file is memory-mapped; cold start reads it once |
-
-**Can it run on 32 GB RAM? No — not at interactive speed.** The pinned expert pool alone is larger
-than 32 GB. `--resident-budget-gib` can cap RAM residency and stream the overflow from SSD, but a
-decode token touches ~232 expert lookups across 29 layers; once a meaningful share of those reads
-hit even a fast NVMe, decode collapses to single-digit tok/s. 32 GB RAM hosts should look at the
-Qwen4-35B recipe instead — it is the smaller-memory tier of the two.
+| **RAM** | 62 GiB | **48 GiB** (`~37.5 GiB` loaded w/ vision) | `32.9 GiB` pinned EXL3 experts + `3.11 GiB` staged vision + `1.5 GiB` embeddings. **Does not fit 32 GB RAM** without SSD spill; use [Qwen4-35B](https://github.com/ouroborosofficial/qwen4-35b-16gb-recipe) on 32 GB machines |
+| **VRAM** | 16 GiB (RTX 5080) | **~10–12 GiB** (est.) | `4.28 GiB` dense trunk + `240 MiB` 2-bit head + KV pool; everything remaining (`8.55 GiB` here = `133/512` experts/layer) accelerates decode |
+| **CPU** | Ryzen 9 9950X3D | AVX-512 VNNI class | Host pool evaluates cold experts in parallel with GPU (`15` workers auto-selected on 16 cores) |
+| **Host link** | PCIe 4.0 x16 (riser) | PCIe 4.0 x16 | Prompt prefill stages off-card experts over PCIe; `~3.7k tok/s` measured even on a Gen 4 riser |
 
 ## Honest limitations
 
-- This is the quality-per-memory play. A 35B-class NVFP4 model is still ~2× faster at concurrency on
-  the same box, and prefill-hungry agentic traffic is better served there (22k tok/s ingestion).
-  nemochonk-EXL3 is the smarter-per-gigabyte tier (AA intelligence 33–36 vs 24–25).
-- nvfp4 KV carries the small measured quality cost above; fp8 stays available and is the default in
-  upstream's own posture.
-- GSM8K/HumanEval regression on this exact stack is pending; the fork evaluation of the same quant
-  was GSM8K 98.0%.
-- The MTP drafter shares the trunk expert machinery — works, but draft acceptance on agentic code
-  traffic is unmeasured here.
+- **Prefill ceiling on EXL3:** Prompt ingestion uses the EXL3 trellis-decode grouped kernel (`~3.7k tok/s`), not a dequant-to-FP16 cuBLAS GEMM path. For prefill-heavy multi-agent loops (19k tok/s prefill, 861 tok/s 8-way aggregate, plus video input), see the companion [Qwen4-35B-A3B 16 GB recipe](https://github.com/ouroborosofficial/qwen4-35b-16gb-recipe).
+- **Single-stream tuned:** `max-running: 1` maximizes GPU expert slots, activates `#3741` KV-tail lending and 32-row lookup verify, and keeps `1.03 GiB` free VRAM for Windows + dynamic vision (`0.85 GiB` transient). Raise `max-running` (and consider `--kv nvfp4` / lower `max-context`) if you need concurrent slots.
+- **Validation scope:** Refusals (`0/5`), math, vision, and 449K needle retrieval were live-verified on the spliced pack; full GSM8K/HumanEval/GPQA sweeps rely on `L3Digital`'s verified Heretic `gguf` (GPQA 90.4%, GSM8K 97.5%, HumanEval 98.2%, MMMU 84.8%) + our prior GSM8K 98.0% EXL3 expert validation and the 1,048-tensor bit-identity audit.
+- **Greedy non-determinism:** Adaptive expert placement shifts rounding slightly run-to-run (documented upstream Basalt behavior); use 3× medians for speed/eval comparisons.
