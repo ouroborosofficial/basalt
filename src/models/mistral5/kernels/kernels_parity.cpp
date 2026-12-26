@@ -348,7 +348,63 @@ void test_gdp() {
 
 // ---- 3. the sparse MQA ------------------------------------------------------------------------------------------------
 // The value of element i of part (0 key, 1 value) of a host copy of a cache row.
+void fwht256_host(double* v) {
+    for (int h = 1; h < 256; h <<= 1)
+        for (int i = 0; i < 256; i += 2 * h)
+            for (int j = i; j < i + h; ++j) {
+                const double x = v[j], y = v[j + h];
+                v[j] = x + y;
+                v[j + h] = x - y;
+            }
+    for (int d = 0; d < 256; ++d) v[d] /= 16.0;
+}
+
+// fp32 rounding to the E4M3 grid, the host mirror of the device conversion.
+float e4m3_fp32_round(float v) {
+    const double av = std::fabs((double) v), sign = v < 0 ? -1.0 : 1.0;
+    if (av >= 448.0) return (float) (sign * 448.0);
+    double best = 0.0, bd = 1e300;
+    for (int c = 0; c < 128; ++c) {
+        const int e = (c >> 3) & 15, m = c & 7;
+        const double x = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
+        const double d = std::fabs(x - av);
+        if (d < bd) {
+            bd = d;
+            best = x;
+        }
+    }
+    return (float) (sign * best);
+}
+
+// fp32 rounding to the E2M1 grid, mirroring kv4_e2m1_code's thresholds.
+float e2m1_fp32_round(float v) {
+    static const double mag[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    const double a = std::fabs((double) v);
+    int m;
+    if (a <= 0.25) m = 0;
+    else if (a < 0.75) m = 1;
+    else if (a <= 1.25) m = 2;
+    else if (a < 1.75) m = 3;
+    else if (a <= 2.5) m = 4;
+    else if (a < 3.5) m = 5;
+    else if (a <= 5.0) m = 6;
+    else m = 7;
+    return (float) ((v < 0 ? -1.0 : 1.0) * mag[m]);
+}
+
+double e2m1_host(uint8_t c) {
+    static const double mag[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    const double v = mag[c & 7];
+    return (c & 8) ? -v : v;
+}
+
 double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
+    if (f == KvFmt::Nvfp4) {
+        const uint8_t byte = row[part * kNv4PartBytes + i / 2];
+        const uint8_t nib = (i & 1) ? (uint8_t) (byte >> 4) : (uint8_t) (byte & 15);
+        const uint8_t sb = row[2 * kNv4PartBytes + part * kNv4Groups + i / 16];
+        return e2m1_host(nib) * (double) e4m3(sb);
+    }
     float s;
     std::memcpy(&s, row + 2 * kSdsaHeadDim + 4 * (part * 2 + (i >> 7)), 4);
     const uint8_t c = row[part * 256 + i];
@@ -356,7 +412,7 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
 }
 
 void test_sdsa(KvFmt fmt) {
-    const char* tag = fmt == KvFmt::Fp8 ? "fp8" : "int8";
+    const char* tag = fmt == KvFmt::Fp8 ? "fp8" : fmt == KvFmt::Nvfp4 ? "nvfp4" : "int8";
     const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
     const int64_t ld = 2 * D + 32;
     auto kv = rnd((size_t) P * ld, -3, 3, 41);
@@ -370,15 +426,33 @@ void test_sdsa(KvFmt fmt) {
     int32_t* d_pos = dev(pos);
     kv_store(d_kv, d_kv + D, ld, d_pos, P, c, nullptr);
     const auto rows = host(c.kv, (size_t) P * kv_row_bytes(fmt));
-    double qerr = 0;
+    double qerr = 0, qexact = 0;
     for (int p = 0; p < P; ++p)
-        for (int part = 0; part < 2; ++part)
+        for (int part = 0; part < 2; ++part) {
+            double refv[kSdsaHeadDim];
+            for (int i = 0; i < D; ++i) refv[i] = kv[(size_t) p * ld + part * D + i];
+            if (fmt == KvFmt::Nvfp4) fwht256_host(refv);   // the rows store the turned vector
             for (int i = 0; i < D; ++i) {
-                const double ref = kv[(size_t) p * ld + part * D + i];
-                qerr = std::max(qerr, std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - ref));
+                const double stored = kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt);
+                qerr = std::max(qerr, std::fabs(stored - refv[i]));
+                if (fmt == KvFmt::Nvfp4) {
+                    // the mirror of the kernel's group quantization: same scale byte, same rounded grid
+                    const int grp = i / 16;
+                    float amax = 0.f;
+                    for (int e = grp * 16; e < grp * 16 + 16; ++e) amax = std::max(amax, std::fabs((float) refv[e]));
+                    const float scf = std::max(amax, 6.0f * 0.001953125f) / 6.0f;
+                    const float sdec = e4m3_fp32_round(scf);
+                    const float grid = std::min(std::max((float) refv[i] / sdec, -6.0f), 6.0f);
+                    qexact = std::max(qexact, std::fabs(stored - (double) (e2m1_fp32_round(grid) * sdec)));
+                }
             }
+        }
     std::printf("kv_store %s: max |stored - value| %.4f\n", tag, qerr);
-    expect(qerr < (fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
+    expect(fmt == KvFmt::Nvfp4 || qerr < (fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
+    if (fmt == KvFmt::Nvfp4) {
+        std::printf("kv_store nvfp4: max |stored - mirror| %.3e\n", qexact);
+        expect(qexact == 0.0, "kv_store nvfp4 matches the mirror quantization bitwise");
+    }
 
     // rows at the last positions, a selection of every other key for the rows past top_k
     std::vector<int32_t> qpos = {3, 63, 64, 150, 298, 299};
@@ -387,6 +461,7 @@ void test_sdsa(KvFmt fmt) {
     for (int r = 0; r < R; ++r)
         for (int j = 0; j < topk; ++j) sel[(size_t) r * topk + j] = std::min(j * 2, qpos[r]);
     float* d_q = dev(q);
+    if (fmt == KvFmt::Nvfp4) sdsa_fwht_rows(d_q, (int64_t) heads * D, heads, R, nullptr);
     int32_t *d_qp = dev(qpos), *d_sel = dev(sel);
     const float scale = 1.0f / 16.0f;
     void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, topk, P));
@@ -399,23 +474,28 @@ void test_sdsa(KvFmt fmt) {
         if (qpos[r] + 1 > topk) keys.assign(sel.begin() + (size_t) r * topk, sel.begin() + (size_t) (r + 1) * topk);
         else for (int k = 0; k <= qpos[r]; ++k) keys.push_back(k);
         for (int h = 0; h < heads; ++h) {
+            double q_ref[kSdsaHeadDim];
+            for (int i = 0; i < D; ++i) q_ref[i] = bf16_round(q[((size_t) r * heads + h) * D + i]);
+            if (fmt == KvFmt::Nvfp4) fwht256_host(q_ref);
             std::vector<double> sc(keys.size());
             double mx = -1e300;
             for (size_t j = 0; j < keys.size(); ++j) {
                 const uint8_t* row = rows.data() + (size_t) keys[j] * kv_row_bytes(fmt);
                 double d = 0;
-                for (int i = 0; i < D; ++i) d += bf16_round(q[((size_t) r * heads + h) * D + i]) * kv_host(row, 0, i, fmt);
+                for (int i = 0; i < D; ++i) d += q_ref[i] * kv_host(row, 0, i, fmt);
                 sc[j] = d * scale;
                 mx = std::max(mx, sc[j]);
             }
             double sum = 0;
             for (double& v : sc) sum += (v = std::exp(v - mx));
+            double acc[kSdsaHeadDim] = {};
             for (int i = 0; i < D; ++i) {
-                double a = 0;
                 for (size_t j = 0; j < keys.size(); ++j)
-                    a += sc[j] * kv_host(rows.data() + (size_t) keys[j] * kv_row_bytes(fmt), 1, i, fmt);
-                oref[((size_t) r * heads + h) * D + i] = a / sum;
+                    acc[i] += sc[j] * kv_host(rows.data() + (size_t) keys[j] * kv_row_bytes(fmt), 1, i, fmt);
+                acc[i] /= sum;
             }
+            if (fmt == KvFmt::Nvfp4) fwht256_host(acc);
+            for (int i = 0; i < D; ++i) oref[((size_t) r * heads + h) * D + i] = acc[i];
         }
     }
     // the query rounds to BF16 and each probability x value scale to BF16: a few parts in a thousand of the values' scale
@@ -830,6 +910,7 @@ int main(int argc, char** argv) {
         test_gdp_commit();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
+        test_sdsa(KvFmt::Nvfp4);
         test_topk_split();
         test_vision();
         test_head_screen();

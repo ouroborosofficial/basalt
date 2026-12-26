@@ -8,6 +8,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -175,6 +176,12 @@ bool PromptPath::init(std::string& err) {
     return open_bounce(err);
 }
 
+// A slice's rows when the experts are EXL3: the grouped kernel's scratch grows per entry and its grid caps them, so
+// a chunk's pairs reach it in slices of at most 4,096 entries (the shape the format's first integration proved).
+static int exl3_slice_rows(const Geometry& g) {
+    return std::max(1, 4096 / g.n_used);
+}
+
 // Placement budget before sharing buffers (the staging apart).
 uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
     const int64_t R = rows, P = R * g.n_used;
@@ -183,6 +190,11 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     // Keep placement stable by budgeting the optional expert IDs even when the prompt omits them.
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
+    if (kernels::cpu::exl3_supported(g.ex_gu_type)) {
+        const uint64_t entries = (uint64_t) exl3_slice_rows(g) * g.n_used;
+        sum += entries * 16 + (uint64_t) (entries + 2) * 4 + 4;
+        sum += kernels::native_expert_scratch_bytes(expert_layout_for(g), entries);
+    }
     sum += kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
@@ -258,6 +270,15 @@ cudaError_t PromptPath::alloc_all() {
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    if (kernels::cpu::exl3_supported(g.ex_gu_type)) {
+        const int64_t entries = exl3_slice_rows(g) * g.n_used;
+        exl3_ptr_ = (unsigned long long*) a((size_t) entries * 8);
+        exl3_start_ = (int32_t*) a((size_t) (entries + 2) * 4);
+        exl3_ng_ = (int32_t*) a(4);
+        exl3_dst_ = (int32_t*) a((size_t) entries * 4);
+        exl3_tok_ = (int32_t*) a((size_t) entries * 4);
+        exl3_scr_ = a(kernels::native_expert_scratch_bytes(expert_layout_for(g), entries));
+    }
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
@@ -516,8 +537,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
+    bk::NativeExpertLayout L = expert_layout_for(g);
     const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
@@ -923,12 +943,26 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    const bool exl3 = kernels::cpu::exl3_supported(g.ex_gu_type);
+    if (!exl3) mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+    if (exl3) {
+        const bk::NativeExpertLayout L = expert_layout_for(g);
+        const int k = g.n_used, slice = exl3_slice_rows(g);
+        const unsigned long long* tab = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
+        for (int r0 = 0; r0 < rows; r0 += slice) {
+            const int nr = std::min(slice, rows - r0);
+            const int pairs = nr * k;
+            bk::moe_plan(ids + (size_t) r0 * k, nr, k, NE, tab, exl3_ptr_, exl3_start_, exl3_ng_, exl3_dst_, exl3_tok_, st);
+            bk::native_expert_grouped(L, exl3_ptr_, exl3_start_, exl3_ng_, exl3_dst_, exl3_tok_, std::min(pairs, NE), pairs,
+                                      lat + (size_t) r0 * LT, exl3_scr_, out + (size_t) r0 * k * LT, st);
+        }
+    } else {
+        const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+        expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                        reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+                        (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+    }
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.

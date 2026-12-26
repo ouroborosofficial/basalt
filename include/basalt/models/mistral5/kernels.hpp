@@ -256,13 +256,22 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
 /// A cache row's format: the release's FP8 (E4M3 codes, a power-of-two scale per 128 values), int8 (an absmax/127 scale per
-/// 128 values), or BF16 (the MTP block's).
-enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2 };
-/// Bytes of one cached position: key then value, 256 values each, then 4 fp32 scales (key's two, value's two) unless BF16.
+/// 128 values), NVFP4 (E2M1 codes, an E4M3 scale per 16 values, the rows Hadamard-turned like basalt/kernels/kv_fp4.cuh),
+/// or BF16 (the MTP block's).
+enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2, Nvfp4 = 3 };
+/// Bytes of one cached position. FP8/int8: key then value, 256 values each, then 4 fp32 scales (key's two, value's two).
+/// NVFP4: 128 bytes of key codes then 128 of value codes (element 2i in byte i's low nibble), then the 16+16 scale bytes.
 #ifdef __CUDACC__
 __host__ __device__
 #endif
-constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim : 2 * (size_t) kSdsaHeadDim + 16; }
+constexpr size_t kv_row_bytes(KvFmt f) {
+    return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim
+         : f == KvFmt::Nvfp4 ? (size_t) kSdsaHeadDim + 32
+                             : 2 * (size_t) kSdsaHeadDim + 16;
+}
+/// Bytes of one NVFP4 row's key or value codes (256 E2M1) and the scale bytes of its 16 groups of 16 values.
+constexpr size_t kNv4PartBytes = kSdsaHeadDim / 2;
+constexpr int kNv4Groups = kSdsaHeadDim / 16;
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
 
@@ -280,8 +289,15 @@ struct SdsaCache {
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
 
-/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
-void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows. An NVFP4 cache's
+/// rows are Hadamard-turned as they are quantized, and the same call turns the query heads they attend with (qrot's
+/// qheads vectors of 256, rows ldq apart, in place; null where no query reads these rows) and the attention's output
+/// turns back. The turn is exact, so the call is idempotent only once: a second store of the same rows turns them back.
+void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
+              float* qrot = nullptr, int64_t ldq = 0, int qheads = 0);
+
+/// The normalized Hadamard turn of rows x vectors of 256 floats in place: vector v of row r at data + r * ld + v * 256.
+void sdsa_fwht_rows(float* data, int64_t ld, int vectors, int rows, void* stream);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf

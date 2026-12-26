@@ -1,6 +1,7 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/model/pack_json.hpp"
 
 #include <sstream>
@@ -150,13 +151,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     const int n_layers = g.n_moe + (g.mtp_layers > 0 ? 1 : 0);
     p.experts.assign((size_t) n_layers, ExpertLayer{});
     std::vector<bool> seen((size_t) n_layers, false);
+    auto type_ok = [](int t) { return t == kTypeMxfp4 || kernels::cpu::exl3_supported(t); };
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || !type_ok((int) gu) ||
+            !type_ok((int) dt)) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
@@ -168,6 +170,19 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = "experts.layout lists no experts for layer " + std::to_string(l);
             return false;
         }
+    // the engine's expert paths share one evaluation layout across the layers, so the layers must agree on types
+    // (and on their stride, which the layout carries to the kernels)
+    for (int l = 1; l < n_layers; ++l)
+        if (p.experts[(size_t) l].gu_type != p.experts[0].gu_type || p.experts[(size_t) l].d_type != p.experts[0].d_type ||
+            p.experts[(size_t) l].blob_bytes != p.experts[0].blob_bytes) {
+            err = "experts.layout: the layers mix expert types or strides, which this engine does not run";
+            return false;
+        }
+    if (n_layers > 0) {
+        g.ex_gu_type = p.experts[0].gu_type;
+        g.ex_d_type = p.experts[0].d_type;
+        g.ex_blob_bytes = p.experts[0].blob_bytes;
+    }
     return true;
 }
 

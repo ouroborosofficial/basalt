@@ -4,6 +4,7 @@
 
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"
 
 #include <cuda_bf16.h>
@@ -101,11 +102,43 @@ template <>
 struct RawTile<KvFmt::Bf16> {
     uint4 a0, a0b, a1, a1b;
 };
+template <>
+struct RawTile<KvFmt::Nvfp4> {
+    uint2 c0, c1;      // 8 code bytes (16 values) of each key's part slice
+    uint32_t s0, s1;   // their group scale bytes
+};
+
+// One byte's two E2M1 codes (low nibble first) times the decoded group scale, as a bf16 pair. The values come back at
+// 2^-14 like kv4_decode8, so the scale arrives premultiplied by 16384.
+__device__ __forceinline__ uint32_t nv4byte_to_bf16x2(uint32_t byte, float s16384) {
+    const float v0 = ::basalt::kernels::kv4_e2m1_value14(byte & 15u) * s16384;
+    const float v1 = ::basalt::kernels::kv4_e2m1_value14(byte >> 4) * s16384;
+    return pack_bf16(v0, v1);
+}
+
+// A thread's 16 NVFP4 values (8 code bytes, position order) with their scale byte into 16 bf16 at dst.
+__device__ __forceinline__ void unpack16_nv4_to_smem(uint2 codes, uint32_t scale_byte, __nv_bfloat16* dst) {
+    const float s = ::basalt::kernels::kv4_e4m3_value(scale_byte) * 16384.0f;
+    uint32_t out[8];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        out[e] = nv4byte_to_bf16x2((codes.x >> (8 * e)) & 0xffu, s);
+        out[e + 4] = nv4byte_to_bf16x2((codes.y >> (8 * e)) & 0xffu, s);
+    }
+    *reinterpret_cast<uint4*>(dst) = make_uint4(out[0], out[1], out[2], out[3]);
+    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(out[4], out[5], out[6], out[7]);
+}
 
 __device__ __forceinline__ uint4 load_u4_checked(const uint8_t* p, bool aligned16) {
     if (aligned16) return *reinterpret_cast<const uint4*>(p);
     const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
     return make_uint4(w[0], w[1], w[2], w[3]);
+}
+
+__device__ __forceinline__ uint2 load_u2_checked(const uint8_t* p, bool aligned8) {
+    if (aligned8) return *reinterpret_cast<const uint2*>(p);
+    return make_uint2(p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24),
+                      p[4] | ((uint32_t) p[5] << 8) | ((uint32_t) p[6] << 16) | ((uint32_t) p[7] << 24));
 }
 
 __device__ __forceinline__ float4 load_f4_checked(const uint8_t* p, bool aligned16) {
@@ -130,6 +163,21 @@ __device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ 
             r.a1 = load_u4_checked(p, aligned16);
             r.a1b = load_u4_checked(p + 16, aligned16);
         }
+    } else if constexpr (F == KvFmt::Nvfp4) {
+        // the thread's 16 values of the part are its group: 8 code bytes at e_off / 2, one scale byte per 16 values
+        const size_t boff = (size_t) (part * kNv4PartBytes + e_off / 2);
+        const size_t soff = 2 * kNv4PartBytes + (size_t) part * kNv4Groups + (size_t) (e_off / 16);
+        const bool aligned8 = ((((uintptr_t) cache) | rb) & 7u) == 0u;
+        if (k_idx0 >= 0) {
+            const uint8_t* p = cache + (size_t) k_idx0 * rb;
+            r.c0 = load_u2_checked(p + boff, aligned8);
+            r.s0 = p[soff];
+        }
+        if (k_idx1 >= 0) {
+            const uint8_t* p = cache + (size_t) k_idx1 * rb;
+            r.c1 = load_u2_checked(p + boff, aligned8);
+            r.s1 = p[soff];
+        }
     } else {
         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off);
         if (k_idx0 >= 0) r.a0 = load_u4_checked(cache + (size_t) k_idx0 * rb + boff, aligned16);
@@ -145,6 +193,9 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<MAX
         *reinterpret_cast<uint4*>(&sm.kv[kk0][e_off + 8]) = r.a0b;
         *reinterpret_cast<uint4*>(&sm.kv[kk1][e_off]) = r.a1;
         *reinterpret_cast<uint4*>(&sm.kv[kk1][e_off + 8]) = r.a1b;
+    } else if constexpr (F == KvFmt::Nvfp4) {
+        unpack16_nv4_to_smem(r.c0, r.s0, &sm.kv[kk0][e_off]);
+        unpack16_nv4_to_smem(r.c1, r.s1, &sm.kv[kk1][e_off]);
     } else {
         unpack16_to_smem<F>(r.a0, &sm.kv[kk0][e_off]);
         unpack16_to_smem<F>(r.a1, &sm.kv[kk1][e_off]);
@@ -182,7 +233,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     };
     auto load_scales = [&](int32_t t_base, int nt_cur) -> float4 {
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
-        if constexpr (F == KvFmt::Bf16) return make_float4(1.f, 1.f, 1.f, 1.f);
+        if constexpr (F == KvFmt::Bf16 || F == KvFmt::Nvfp4) return make_float4(1.f, 1.f, 1.f, 1.f);   // scales ride in the unpack
         const int32_t key = key_at(t_base, tid);
         return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
     };
@@ -383,13 +434,14 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
 template <bool Q8>
 __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_k, int chunks,
                             const Part* __restrict__ parts, const float* __restrict__ outs, float* __restrict__ out,
-                            ::basalt::kernels::Q81Fm* __restrict__ out_q8, int r0) {
+                            ::basalt::kernels::Q81Fm* __restrict__ out_q8, int r0, int turn) {
     const int h = (int) blockIdx.x, rs = (int) blockIdx.y, r = r0 + rs;
     const int d = (int) threadIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
     const int nc = (int) ((nk + kAttnChunk - 1) / kAttnChunk);
     __shared__ float s_a[kMaxCachedChunks];
+    __shared__ float s_xs[kSdsaHeadDim];
     __shared__ float s_M, s_L;
     if (d == 0) {
         float M = -INFINITY;
@@ -418,7 +470,8 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
             O += outs[pi * kSdsaHeadDim + d] * expf(parts[pi].m - M);
         }
     }
-    const float val = O / L;
+    float val = O / L;
+    if (turn) val = ::basalt::kernels::kv4_hadamard256(val, s_xs, d);   // the values' Hadamard turn comes back out here
     if constexpr (Q8) {
         const size_t blk_idx = ((size_t) r * heads + h) * (kSdsaHeadDim / 32) + (size_t) (d >> 5);
         ::basalt::kernels::q8_1_store_fm(val, out_q8, blk_idx, d & 31);

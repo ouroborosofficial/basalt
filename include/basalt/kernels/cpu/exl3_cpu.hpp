@@ -236,6 +236,25 @@ void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob,
 void exl3_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
                     float* const* out, int r0, int r1);
 
+/// The gateless relu² expert's up rows and activation: ff[t][r] = relu²(bf16(clamp·tanh((W1 x)_r / clamp))) over the
+/// 128-row blocks that start in [r0, r1); x[t] is the token's n_embd floats.  The blob is the non-gated
+/// [w1.trellis | w2.trellis] pair whose vector tail is the four fp16 vectors at its end, in the order
+/// [w1.suh(n_embd) | w1.svh(n_ff) | w2.suh(n_ff) | w2.svh(n_embd)] — f.tail is their total bytes and f.bytes the
+/// blob's stride, so the tail anchors at blob + f.bytes − f.tail.
+void exl3_relu2_up_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
+                        float* const* ff, int r0, int r1, float clamp);
+/// The matching down rows: out[t][r] = (W2 h[t])_r over the 128-row blocks that start in [r0, r1); h[t] is the
+/// token's n_ff floats (the relu² activation above).
+void exl3_relu2_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
+                          float* const* out, int r0, int r1);
+/// The raw pre-Hadamard w1 rows of the gateless expert over the 16-row tiles that start in [r0, r1), for the pool's
+/// split evaluation; finish with exl3_relu2_finish once all tiles of the expert are done.
+void exl3_relu2_up_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* u_act,
+                                int nt, float* const* u_out, int r0, int r1);
+/// The gateless finish of the pool's split evaluation: the w1 output transform over the full width, then the
+/// bf16-rounded capped relu² in place, one token group.
+void exl3_relu2_finish(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* ff, float clamp);
+
 namespace exl3_detail {
 void rows_avx2(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 void rows_avx2_base(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
