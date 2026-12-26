@@ -1,5 +1,11 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+> **Fork branch `mistral5-v011-exl3-nvfp4` (Basalt `v0.11.0+`):** two 16 GB GPU recipes and the engine patches behind them —
+>
+> - **Mistral 5 Nano Heretic EXL3 (`v0.11.0+`)**: 95B MoE + Pixtral vision at **183–220 tok/s** decode (structured answer phase **270–302**), **~3.7k tok/s** prefill, **512K lossless FP8 context** (needle verified @ **449K** at **145.5 tok/s**), zero refusals — [docs/mistral5-exl3-16gb-recipe.md](docs/mistral5-exl3-16gb-recipe.md)
+> - **Qwen4-35B-A3B**: 300–810 tok/s agentic decode with vision + video, 980K deep context — [ouroborosofficial/qwen4-35b-16gb-recipe](https://github.com/ouroborosofficial/qwen4-35b-16gb-recipe) ([local copy](docs/qwen4-16gb-recipe.md))
+> - plus type-166 EXL3 gateless `relu²` experts, gateless scratch + `moe_sort` 16K prefill slicing, Hadamard NVFP4 KV cache, and [`tools/splice_heretic_exl3.py`](tools/splice_heretic_exl3.py).
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM
