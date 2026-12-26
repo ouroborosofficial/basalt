@@ -54,12 +54,12 @@ NativeExpertLayout exl3_expert_layout(int gu_type, int d_type, int64_t n_embd, i
     return L;
 }
 
-// [2 cap][n_embd] of split gate and up inputs, [2 cap][n_ff] of their inner products, [cap][n_ff] of split down
-// inputs, [cap][n_embd] of its inner products
-size_t exl3_expert_scratch_bytes(int64_t cap, int64_t n_embd, int64_t n_ff) {
-    const size_t c = (size_t) cap, f = sizeof(float), h = sizeof(__half);
+// [up_m * cap][n_embd] of split gate/up inputs, [up_m * cap][n_ff] of their inner products, [cap][n_ff] of split down
+// inputs, [cap][n_embd] of its inner products (up_m = 1 for gateless relu2, 2 for gated SwiGLU)
+size_t exl3_expert_scratch_bytes(int64_t cap, int64_t n_embd, int64_t n_ff, bool gateless) {
+    const size_t c = (size_t) cap, f = sizeof(float), h = sizeof(__half), up_m = gateless ? 1 : 2;
     auto split = [&](size_t rows, int64_t n) { return 2 * al256(rows * (size_t) n * h) + al256(rows * (size_t) (n / kHad) * f); };
-    return split(2 * c, n_embd) + al256(2 * c * (size_t) n_ff * f) + split(c, n_ff) + al256(c * (size_t) n_embd * f);
+    return split(up_m * c, n_embd) + al256(up_m * c * (size_t) n_ff * f) + split(c, n_ff) + al256(c * (size_t) n_embd * f);
 }
 
 void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {

@@ -176,10 +176,11 @@ bool PromptPath::init(std::string& err) {
     return open_bounce(err);
 }
 
-// A slice's rows when the experts are EXL3: the grouped kernel's scratch grows per entry and its grid caps them, so
-// a chunk's pairs reach it in slices of at most 4,096 entries (the shape the format's first integration proved).
+// A slice's rows when the experts are EXL3: wider slices let exl3_mul1_bands_kernel retain W_up weights in SMEM
+// across multi-chunk passes (b1 - b0 == 1 on 768-wide latent experts) and cut W_down VRAM re-reads linearly while
+// keeping scratch (~610 MiB at 16,380 gateless entries) small enough for deep-context prompt passes on 16 GB cards.
 static int exl3_slice_rows(const Geometry& g) {
-    return std::max(1, 4096 / g.n_used);
+    return std::max(1, 16384 / g.n_used);
 }
 
 // Placement budget before sharing buffers (the staging apart).
@@ -191,9 +192,8 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     if (kernels::cpu::exl3_supported(g.ex_gu_type)) {
-        const uint64_t entries = (uint64_t) exl3_slice_rows(g) * g.n_used;
-        sum += entries * 16 + (uint64_t) (entries + 2) * 4 + 4;
-        sum += kernels::native_expert_scratch_bytes(expert_layout_for(g), entries);
+        const uint64_t entries = (uint64_t) std::min(rows, exl3_slice_rows(g)) * g.n_used;
+        sum += 256 + kernels::native_expert_scratch_bytes(expert_layout_for(g), entries);
     }
     sum += kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
@@ -271,13 +271,13 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     if (kernels::cpu::exl3_supported(g.ex_gu_type)) {
-        const int64_t entries = exl3_slice_rows(g) * g.n_used;
-        exl3_ptr_ = (unsigned long long*) a((size_t) entries * 8);
-        exl3_start_ = (int32_t*) a((size_t) (entries + 2) * 4);
+        const int64_t entries = (int64_t) std::min(rows_, exl3_slice_rows(g)) * g.n_used;
         exl3_ng_ = (int32_t*) a(4);
-        exl3_dst_ = (int32_t*) a((size_t) entries * 4);
-        exl3_tok_ = (int32_t*) a((size_t) entries * 4);
         exl3_scr_ = a(kernels::native_expert_scratch_bytes(expert_layout_for(g), entries));
+        if (ok && exl3_ng_) {
+            const int32_t ne = g.n_expert;
+            ok = cudaMemcpy(exl3_ng_, &ne, sizeof(ne), cudaMemcpyHostToDevice) == cudaSuccess;
+        }
     }
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
@@ -953,8 +953,8 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         for (int r0 = 0; r0 < rows; r0 += slice) {
             const int nr = std::min(slice, rows - r0);
             const int pairs = nr * k;
-            bk::moe_plan(ids + (size_t) r0 * k, nr, k, NE, tab, exl3_ptr_, exl3_start_, exl3_ng_, exl3_dst_, exl3_tok_, st);
-            bk::native_expert_grouped(L, exl3_ptr_, exl3_start_, exl3_ng_, exl3_dst_, exl3_tok_, std::min(pairs, NE), pairs,
+            bk::moe_sort(ids + (size_t) r0 * k, nr, k, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+            bk::native_expert_grouped(L, tab, eb_.bounds, exl3_ng_, eb_.dst, eb_.tok, NE, pairs,
                                       lat + (size_t) r0 * LT, exl3_scr_, out + (size_t) r0 * k * LT, st);
         }
     } else {

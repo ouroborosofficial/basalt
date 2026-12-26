@@ -195,10 +195,9 @@ private:
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
-    // the EXL3 layers' routed experts run the grouped kernel (the MXFP8 products are the MXFP4 form's): a launch's
-    // entries are capped, so a chunk's rows go in slices; these are one slice's plan arrays and scratch
-    unsigned long long* exl3_ptr_ = nullptr;
-    int32_t *exl3_start_ = nullptr, *exl3_ng_ = nullptr, *exl3_dst_ = nullptr, *exl3_tok_ = nullptr;
+    // the EXL3 layers' routed experts run the grouped kernel using eb_.bounds/tok/dst from moe_sort:
+    // exl3_ng_ holds the constant n_expert (512) on device and exl3_scr_ holds one slice's activation scratch
+    int32_t* exl3_ng_ = nullptr;
     void* exl3_scr_ = nullptr;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
