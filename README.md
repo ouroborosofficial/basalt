@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+> **MOVED -> [`ouroborosofficial/Nest-LLM` (`recipe/muse-glimmer-30b-16gb`)](https://github.com/ouroborosofficial/Nest-LLM/tree/recipe/muse-glimmer-30b-16gb)**
+>
+> This branch has moved to **[`ouroborosofficial/Nest-LLM`](https://github.com/ouroborosofficial/Nest-LLM)** (`main` unified engine + [`recipe/muse-glimmer-30b-16gb`](https://github.com/ouroborosofficial/Nest-LLM/tree/recipe/muse-glimmer-30b-16gb)). Kept live here so existing links stay working.
+---
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 > **Fork branch `mistral5-v011-exl3-nvfp4` (Basalt `v0.11.0+` — Recipe V4):** two 16 GB GPU recipes and the Blackwell kernel patches behind them —
