@@ -25,9 +25,14 @@ Measured 2026-12-27 on **RTX 5080 16 GB (PCIe 4.0 x16 riser)** + **Ryzen 9 9950X
 
 ## Downloads & Pack Setup
 
-1. **Base EXL3 pack (non-abliterated, `42.57 GiB`):**
-   [`ouroborosofficial/nemochonk-nano-95b`](https://huggingface.co/ouroborosofficial/nemochonk-nano-95b) — `Mistral-5-Nano-Preview-EXL3.basalt` (`turboderp` `sc_3.12bpw` EXL3 type-166 experts, GSM8K 98.0% validated on the original EXL3 port).
-2. **Surgical Heretic abliteration (optional, recommended — saves downloading 55 GiB):**
+1. **Pre-built V4 Heretic EXL3 pack (recommended, `41.84 GiB` — direct download, no manual splicing needed):**
+   [`ouroborosofficial/nemochonk-nano-95b`](https://huggingface.co/ouroborosofficial/nemochonk-nano-95b) — `Mistral-5-Nano-Heretic-EXL3.basalt` (`turboderp` `sc_3.12bpw` EXL3 type-166 experts + surgical [`synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) dense write-back splice + upstream Basalt format):
+   ```sh
+   huggingface-cli download ouroborosofficial/nemochonk-nano-95b Mistral-5-Nano-Heretic-EXL3.basalt --local-dir ./models
+   ```
+2. **Base EXL3 pack (non-abliterated, `42.57 GiB`):**
+   [`ouroborosofficial/nemochonk-nano-95b`](https://huggingface.co/ouroborosofficial/nemochonk-nano-95b) — `Mistral-5-Nano-Preview-EXL3.basalt` (GSM8K 98.0% validated).
+3. **Reproducing the surgical Heretic abliteration splice yourself (optional):**
    [`synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) only modifies **53 dense write-back matrices** in blocks `11..31`, leaving all `512×28` routed experts, Pixtral vision, embeddings, `lm_head`, and the MTP drafter bit-for-bit untouched.
    [`tools/splice_heretic_exl3.py`](../tools/splice_heretic_exl3.py) fetches *only* the verified `8.899 GiB` `gguf` section from [`L3Digital/NemoChonk-Nano-95B-A7B-Heretic-Basalt`](https://huggingface.co/L3Digital/NemoChonk-Nano-95B-A7B-Heretic-Basalt) via HTTP range requests, verifies SHA-256 and runs a 1,048-tensor diff audit (`995` bit-identical, `53` modified, `0` vision/MTP/head changes), and splices it onto your EXL3 experts in ~5 minutes:
 
