@@ -25,8 +25,9 @@ bool Session::disk_identity_extra(std::string& out) const {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (save && stale_) return stale();
-    if (save && (int64_t) hist_.size() - pos > kChunk)
-        return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
+    const int chunk = prompt_chunk_rows();
+    if (save && (int64_t) hist_.size() - pos > chunk)
+        return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(chunk) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
     st.peer_regions.clear();
     st.further.clear();

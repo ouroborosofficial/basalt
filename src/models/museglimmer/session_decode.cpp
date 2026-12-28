@@ -68,7 +68,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     const int64_t V = g_.n_vocab;
     int32_t pos[kTreeNodes];
     int32_t* tab = tree_h_;
-    int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
+    int32_t* depth = tree_h_ + (size_t) kTreeNodes * kTreeSlots;
     for (int t = 0; t < N; ++t) {
         depth[t] = dep[t];
         pos[t] = (int32_t) (r.pos + dep[t]);
@@ -82,7 +82,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         return true;
     }
     head_rows_ = N;
-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
+    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kTreeNodes * kTreeSlots);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;

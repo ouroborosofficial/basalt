@@ -192,9 +192,15 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     int max_verify_window() const override { return kRows; }
-    // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
-    int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
-    int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, or kTreeNodes tree on solo STQ)
+    int max_window() const override {
+        if (!m_.has_drafter()) return 1;
+        const int sp = std::clamp(m_.flags().spec, 1, kRows);
+        return sp == kRows ? m_.tree_nodes() : sp;
+    }
+    int max_lookup_window() const override {
+        return m_.has_drafter() && m_.flags().spec >= kRows ? m_.verify_rows() : max_window();
+    }
     // A short series can displace a longer exact copy or a full block of neural drafts.
     bool full_series_only() const override { return m_.cut().split(); }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
@@ -249,8 +255,8 @@ public:
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
-    // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
-    int64_t checkpoint_lag_rows() const override { return kChunk; }
+    // the rings hold a checkpoint's cells while the session runs no more than prompt_chunk_rows() rows past it (running_state)
+    int64_t checkpoint_lag_rows() const override { return prompt_chunk_rows(); }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 

@@ -32,20 +32,26 @@ struct StqDecodeScratch {
 
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
-    static constexpr int kStripRows = 2048;   ///< FFN gate/up strip width (multiple of 128, L2-friendly)
+    static constexpr int kStripRows = 2048;   ///< Default FFN gate/up strip width (multiple of 128, L2-friendly)
     uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
     float* inv_in = nullptr;       ///< [2][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
     float* inv_down = nullptr;     ///< [C][F / 128] fp32
-    float* u_gu = nullptr;         ///< [2][C][kStripRows] fp32 (gate+up strip outputs)
+    float* u_gu = nullptr;         ///< [2][C][gu_strip_rows] fp32 (gate+up strip outputs)
     int max_rows = 0;
     int64_t max_e = 0;
     int64_t max_f = 0;
+    int gu_strip_rows = kStripRows; ///< Active FFN gate/up strip cap (multiple of 128)
     size_t attn_pool_bytes = 0;    ///< contiguous bytes available at hi_in during single-matrix attention calls
     size_t mlp_pool_bytes = 0;     ///< contiguous bytes available at hi_in during MLP (gate+up+down) calls
     uint8_t* spare = nullptr;      ///< memory dead during single-matrix attention calls, for wider weight strips
     size_t spare_bytes = 0;
 };
+
+/// Active FFN gate/up strip cap (BASALT_STQ_GU_STRIP, multiple of 128 in 128..4096; default kStripRows).
+int stq_prompt_gu_strip_cap();
+/// Whether gate+up strip output buffer `u_gu` stores BF16 (half traffic, L2-resident) instead of FP32.
+bool stq_prompt_ugu_bf16();
 
 /// Prompt precision mode for dense STQ-Trellis projections (decode T = 1..64 is always FP16).
 enum class StqPromptMode {

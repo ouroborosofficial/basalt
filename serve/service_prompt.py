@@ -1,6 +1,7 @@
 """A request's prompt: rendering, thinking switches, encoding, images and video, fitting, and its progress lines."""
 from __future__ import annotations
 
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -20,6 +21,65 @@ from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT
 # what an earlier picture or video that cannot be read becomes in the prompt
 OMITTED_IMAGE = "[image omitted: it could not be read]"
 OMITTED_VIDEO = "[video omitted: it could not be read]"
+
+_LOCAL_PROMPT_CACHE: tuple[str, int, int, str] | None = None
+
+
+def _load_local_system_prompt(svc) -> str:
+    """Optional server-side local runtime notice via BASALT_SYSTEM_PROMPT_FILE (hot-reloaded) or BASALT_SYSTEM_PROMPT."""
+    global _LOCAL_PROMPT_CACHE
+    text = ""
+    path = (os.environ.get("BASALT_SYSTEM_PROMPT_FILE") or "").strip()
+    if path:
+        try:
+            st = os.stat(path)
+            if _LOCAL_PROMPT_CACHE and _LOCAL_PROMPT_CACHE[:3] == (path, st.st_mtime_ns, st.st_size):
+                text = _LOCAL_PROMPT_CACHE[3]
+            else:
+                text = Path(path).read_text(encoding="utf-8", errors="replace").strip()
+                _LOCAL_PROMPT_CACHE = (path, st.st_mtime_ns, st.st_size, text)
+        except OSError:
+            text = ""
+    if not text:
+        text = (os.environ.get("BASALT_SYSTEM_PROMPT") or "").strip()
+    if not text:
+        return ""
+    model = (getattr(svc, "model", None) or getattr(svc, "name", None) or getattr(getattr(svc, "engine", None), "model_name", None) or "local-basalt")
+    try:
+        return text.replace("{model}", str(model)).replace("{pid}", str(os.getpid()))
+    except Exception:
+        return text
+
+
+def _inject_local_system_prompt(messages, svc):
+    """Attach the configured local-runtime notice once per request without mutating caller lists/dicts."""
+    extra = _load_local_system_prompt(svc)
+    if not extra or not isinstance(messages, list):
+        return messages
+    marker = extra.splitlines()[0].strip()
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") not in ("system", "developer"):
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and (extra in c or (marker and marker in c)):
+            return messages
+        if isinstance(c, list):
+            joined = "\n".join(str(p.get("text") or "") for p in c if isinstance(p, dict))
+            if extra in joined or (marker and marker in joined):
+                return messages
+    out = list(messages)
+    if out and isinstance(out[0], dict) and out[0].get("role") in ("system", "developer"):
+        first = dict(out[0])
+        c = first.get("content")
+        if isinstance(c, str):
+            first["content"] = f"{c}\n\n{extra}" if c.strip() else extra
+        elif isinstance(c, list):
+            first["content"] = [*c, {"type": "text", "text": f"\n\n{extra}"}]
+        else:
+            first["content"] = extra
+        out[0] = first
+        return out
+    return [{"role": "system", "content": extra}, *out]
 
 
 def continued_reply(messages, thinking: bool) -> tuple[list, str]:
@@ -291,6 +351,7 @@ class ServicePrompt:
         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
         connection may name as an image; without one, the remote policy."""
         self.embeddings.path = None
+        messages = _inject_local_system_prompt(messages, self)
         kwargs = self.thinking_kwargs(kwargs)
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
@@ -338,6 +399,7 @@ class ServicePrompt:
     def count_media_tokens(self, messages, tools, kwargs, force, image_access, media):
         """Count even an over-context prompt. No generation will consume the embeddings."""
         self.embeddings.path = None
+        messages = _inject_local_system_prompt(messages, self)
         try:
             return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
         finally:

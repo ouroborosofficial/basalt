@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,21 +31,55 @@ constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;
 constexpr int kCheckpointGrid = 2048;
+/// Runtime prompt chunk rows (BASALT_MUSEGLIMMER_PROMPT_CHUNK=2048|4096, default 4096):
+/// 2048 frees ~474 MiB of PromptPath + SWA ring VRAM on 16 GB GPUs with zero quality loss.
+inline int prompt_chunk_rows() {
+    if (const char* v = std::getenv("BASALT_MUSEGLIMMER_PROMPT_CHUNK"); v && *v) {
+        const int c = std::atoi(v);
+        if (c == 2048 || c == 4096) return c;
+    }
+    return kChunk;
+}
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
-constexpr int prompt_grid(int64_t interval) {
-    return interval % kChunk ? kCheckpointGrid : kChunk;
+inline int prompt_grid(int64_t interval) {
+    const int C = prompt_chunk_rows();
+    return interval % C ? std::min(kCheckpointGrid, C) : C;
 }
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
 /// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
+constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::DraftTree)
+/// Keep a full target window past the visible context so rejected lookup rows cannot overwrite live keys.
+inline int64_t draft_ring_cells(const DraftGeometry& d) { return (int64_t) d.window + kBatchRows; }
+
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
     if (!lone || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
-    return pack.has_stq ? 2 * kRows : kLookupRows;
+    if (pack.has_stq) {
+        if (const char* v = std::getenv("BASALT_MUSEGLIMMER_VERIFY_ROWS"); v && *v) {
+            const int r = std::atoi(v);
+            if (r == kRows || r == 2 * kRows || r == kLookupRows) return r;
+        }
+        return 2 * kRows;
+    }
+    return kLookupRows;
+}
+
+/// Solo DFlash 2 tree width (nodes including root, in [kRows, kTreeNodes]): STQ verify is weight-bandwidth-bound
+/// up to T=32, so verifying a wider best-first UBTree from the same 16-row DFlash forward adds ~0 drafter cost.
+inline int dflash_tree_nodes(const Pack& pack, const model::LoadRequest& req, bool split) {
+    if (split || req.sessions > 1 || !req.draft || req.spec != kRows || pack.geo.draft.block != kRows || !pack.has_stq)
+        return kRows;
+    const int cap = std::min(kTreeNodes, verify_rows(pack, req, false));
+    if (const char* v = std::getenv("BASALT_MUSEGLIMMER_TREE_NODES"); v && *v) {
+        const int n = std::atoi(v);
+        if (n >= kRows && n <= cap) return n;
+    }
+    return kRows;
 }
 
 /// The next neural block already needs its pages. Before reserving them, take the widest proposal within
@@ -183,9 +218,9 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv);
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
-/// What a start allocates after `--kv-resident auto` has measured the free memory and decided, and no plan counts: the
-/// prompt path's cuBLAS handle, kernel modules, stream resources (about 120 MiB seen). attach() cannot spill any more, so
-/// auto leaves this free.
+/// Room for allocations after auto placement, when attach can no longer spill. A lone device session is covered by
+/// shared_bytes' uncounted slack. With several slots the measured cost can exceed that estimate (134 MiB over on a 5090).
+/// The spilling path keeps this allowance for its KV floor check as well.
 inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
@@ -251,6 +286,7 @@ public:
     uint64_t weight_bytes() const { return weight_bytes_; }             ///< the card's weight bytes (the load log's figure)
     uint64_t host_embedding_bytes() const { return host_embedding_bytes_; } ///< mapped pinned host bytes for token_embd (0 on card)
     int verify_rows() const { return cut_.split() ? split_rows_ : museglimmer::verify_rows(pack_, flags_, false); }
+    int tree_nodes() const { return cut_.split() ? kRows : museglimmer::dflash_tree_nodes(pack_, flags_, false); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -365,10 +401,10 @@ constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// A text-only split can use a prompt projection plane for the wide head between prompts.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
                       bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1,
-                      bool text_split = false);
+                      bool text_split = false, bool split = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + prompt_chunk_rows() + 95) / 96 * 96; }
 /// A cell of a window layer (`window`) or a global one under --kv `kv`.
 inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 /// The prompt path's two prefetch planes (prompt.cpp's kv_k_ and kv_v_): the keys and the values of one spilled global layer
@@ -400,7 +436,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 /// prompt path's buffers the first session makes, and every session's own buffers.
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
                       bool kv_host_vmm = false, int kv_stage_slots = -1,
-                      bool text_split = false);
+                      bool text_split = false, bool split = false);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);

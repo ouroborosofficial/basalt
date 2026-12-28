@@ -214,6 +214,107 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
     }
 }
 
+// SMEM-cached tree pair scorer: one block per position p cooperatively fetches the <= top unique pred rows and <= top
+// unique succ rows ONCE via coalesced uint4 bursts (16x less PCIe traffic when pred/succ are host-mapped), then warp kp
+// evaluates all top candidate dots from SMEM in the exact same __fmul_rn / __fmaf_rn / xor-tree order (bit-identical).
+__global__ void candidate_pairs_tree_smem_kernel(const float* __restrict__ lp_rows, int stride, int top,
+                                                 const float* __restrict__ h, const uint16_t* __restrict__ pred,
+                                                 const uint16_t* __restrict__ succ, int rank,
+                                                 const int32_t* __restrict__ anchor, float* __restrict__ pairs,
+                                                 const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    pdl_wait();
+    const int p = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5, warps = (int) blockDim.x >> 5;
+    const int n_prev = (p == 0) ? 1 : top;
+
+    float* h_s = reinterpret_cast<float*>(smem);
+    uint16_t* pred_s = reinterpret_cast<uint16_t*>(h_s + rank);
+    uint16_t* succ_s = pred_s + (size_t) top * rank;
+    int32_t* prev_ids = reinterpret_cast<int32_t*>(succ_s + (size_t) top * rank);
+    int32_t* cand_ids = prev_ids + top;
+    float* cand_lp = reinterpret_cast<float*>(cand_ids + top);
+
+    const float* row = lp_rows + (size_t) p * stride;
+    const float* hp = h + (size_t) p * rank;
+    for (int i = tid; i < rank; i += (int) blockDim.x) h_s[i] = hp[i];
+
+    const int n_u4 = rank >> 3;   // rank % 32 == 0 -> rank * 2B is 64B aligned, uint4 = 8 bf16 values
+    const bool pred_u4 = ((((uintptr_t) pred) & 15u) == 0u);
+    const bool succ_u4 = ((((uintptr_t) succ) & 15u) == 0u);
+
+    for (int w = warp; w < top; w += warps) {
+        const int32_t cid = __float_as_int(row[2 + 2 * w]);
+        if (lane == 0) {
+            cand_ids[w] = cid;
+            cand_lp[w] = row[3 + 2 * w];
+        }
+        if (cid >= 0) {
+            const uint16_t* src = succ + (size_t) cid * rank;
+            uint16_t* dst = succ_s + (size_t) w * rank;
+            if (succ_u4) {
+                for (int i = lane; i < n_u4; i += 32)
+                    reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+            } else {
+                for (int i = lane; i < rank; i += 32) dst[i] = src[i];
+            }
+        }
+    }
+
+    for (int w = warp; w < n_prev; w += warps) {
+        const int32_t pid = (p == 0) ? *anchor : __float_as_int(lp_rows[(size_t) (p - 1) * stride + 2 + 2 * w]);
+        if (lane == 0) prev_ids[w] = pid;
+        if (pid >= 0) {
+            const uint16_t* src = pred + (size_t) pid * rank;
+            uint16_t* dst = pred_s + (size_t) w * rank;
+            if (pred_u4) {
+                for (int i = lane; i < n_u4; i += 32)
+                    reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+            } else {
+                for (int i = lane; i < rank; i += 32) dst[i] = src[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    const float us = u_scale ? u_scale[p] : 1.0f;
+    const float cs = c_scale ? c_scale[p] : 1.0f;
+    for (int kp = warp; kp < n_prev; kp += warps) {
+        const int32_t prev = prev_ids[kp];
+        if (prev < 0 && p != 0) continue;
+        const uint16_t* pr = pred_s + (size_t) kp * rank;
+        float my_dot = 0.0f;
+        if (prev >= 0) {
+            for (int k = 0; k < top; ++k) {
+                if (cand_ids[k] < 0) continue;
+                const uint16_t* sr = succ_s + (size_t) k * rank;
+                float v = 0.0f;
+                for (int i = lane; i < rank; i += 32) {
+                    const float ph = __fmul_rn(__uint_as_float((uint32_t) pr[i] << 16), h_s[i]);
+                    v = __fmaf_rn(ph, __uint_as_float((uint32_t) sr[i] << 16), v);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == k) my_dot = v;
+            }
+        }
+        float e = -INFINITY;
+        if (lane < top && cand_ids[lane] >= 0) {
+            e = tree_edge(p, us, cand_lp[lane], cs, prev >= 0 ? my_dot : 0.0f);
+        }
+        float m = (!isnan(e)) ? e : -INFINITY;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float t = (isfinite(m) && isfinite(e)) ? expf(e - m) : 0.0f;
+        float z = 0.0f;
+        for (int k = 0; k < top; ++k) z += __shfl_sync(0xffffffffu, t, k);
+        const float lse = (isfinite(m) && z > 0.0f) ? m + logf(z) : 0.0f;
+        float* out = pairs + ((size_t) p * top + kp) * top;
+        if (lane < top) out[lane] = isfinite(e) ? e - lse : -INFINITY;
+    }
+}
+
 // candidate_path_kernel's walk over the pair scores, in chunks of positions: (1) every position's pick for every state
 // the walk can reach it in (after candidate k' of the position before, or with no predecessor), each by its own thread;
 // (2) one thread follows the picks from the chunk's first state; (3) the walked states' picks again, with their outputs.

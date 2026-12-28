@@ -44,7 +44,7 @@ void Session::drafter_tap(int j, const float* x, int rows) {
 
 // The later card runs no projection in the split. Its activation holds the last tap and its matrix holds the rest.
 void* PromptPath::saved_tap(int j) const {
-    return j == kTaps - 1 ? dact_ : wb_ + (size_t) (kTaps - 2 - j) * kChunk * m_->geo().n_embd;
+    return j == kTaps - 1 ? dact_ : wb_ + (size_t) (kTaps - 2 - j) * prompt_chunk_rows() * m_->geo().n_embd;
 }
 
 void PromptPath::finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st) {
@@ -59,15 +59,15 @@ void PromptPath::finish_taps(const PromptPath& other, int dev, int rows, cudaStr
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
 // attention's): only the drafts depend on them.
 void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
-    if (!m_->has_drafter()) return;
+    if (!m_->has_drafter() || skip_taps_) return;
     const int E = m_->geo().n_embd;
     // Pack where the residual lives. Only the BF16 input to the projection crosses the split.
     if (defer_taps_) {
         wg::pack(x, E, E, rows, saved_tap(j), st);
         return;
     }
-    wg::pack(x, E, E, rows, dact_, st);
     if (main_) {
+        wg::pack(x, E, E, rows, dact_, st);
         int dev = 0;
         split_check(cudaGetDevice(&dev), "cudaGetDevice");
         split_check(cudaMemcpyPeerAsync(main_->dact_, m_->device(), dact_, dev, (size_t) rows * E * sizeof(uint16_t), st), "cudaMemcpyPeerAsync");
@@ -81,7 +81,12 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
         split_check(cudaStreamWaitEvent(st, tap_used_, 0), "cudaStreamWaitEvent");
         return;
     }
-    project_tap(j, rows, dacc_, st);
+    // On a single card, draft_commit discards all rows before the last dacc_cap_ (= draft_ring_cells) rows;
+    // skipping them here saves 50.4 MiB of VRAM and halves DFlash tap GEMM work on 4K chunks with bit-exact rings.
+    const int skip = std::max(0, rows - dacc_cap_);
+    const int keep = rows - skip;
+    wg::pack(x + (size_t) skip * E, E, E, keep, dact_, st);
+    project_tap(j, keep, dacc_, st);
 }
 
 void PromptPath::project_tap(int j, int rows, float* sum, cudaStream_t st) {
@@ -113,11 +118,13 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     Ops ops{*this, w, kd, st};
     // A chunk may hold more rows than the ring has cells: two of them would write one cell in one launch, in no order.
     const int64_t skip = std::max<int64_t>(0, rows - ds.cells);
+    const int64_t tap_skip = (!earlier && !m_->cut().split()) ? std::max<int64_t>(0, rows - dacc_cap_) : 0;
+    const int64_t src_off = std::max<int64_t>(0, skip - tap_skip);
     rows -= (int) skip;
     pos0 += skip;
     upload_positions(cpos_h_, cpos_, rows, pos0, st);
     // The norm consumes the earlier sum before the context layers reuse its rows.
-    wg::norm_pack((earlier ? tmp_ : dacc_) + skip * g.n_embd, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
+    wg::norm_pack((earlier ? tmp_ : dacc_) + src_off * g.n_embd, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
                                   ds.dv.data(), pos0, ds.cells, st);
     note_commit(ds, pos0, rows);

@@ -683,6 +683,16 @@ int main() {
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
         const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
         check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+        // Uncounted runtime slack in shared_bytes: 96 MiB for a lone single-card session, 256 MiB for multi-slot or split.
+        const auto slack = [&](int sessions, bool split) {
+            return shared_bytes(p8.geo, 8192, KvType::I8, sessions, false, false, true, kRows, false, -1, false, split) -
+                   attach_bytes(p8, 8192, KvType::I8, sessions, false, kRows, false, -1, false);
+        };
+        check(slack(1, false) == 96 * kMiB, "a lone single-card session reserves 96 MiB of uncounted runtime slack");
+        check(slack(2, false) == 256 * kMiB && slack(4, false) == 256 * kMiB,
+              "multi-slot sessions keep 256 MiB of uncounted runtime slack");
+        check(slack(1, true) == 256 * kMiB && slack(2, true) == 256 * kMiB,
+              "multi-card splits keep 256 MiB of uncounted runtime slack");
     }
 
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.

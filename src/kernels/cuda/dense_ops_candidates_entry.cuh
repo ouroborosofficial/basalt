@@ -321,8 +321,20 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
     }
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && max_depth > 0 && max_depth <= 65535) {   // the depths are the pair launch's grid height
-        launch_pdl(candidate_pairs_kernel<true>, dim3((unsigned) top, (unsigned) max_depth), dim3((unsigned) (std::min(top, 32) * 32)), 0,
-                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale);
+        static const bool use_smem = [] {
+            const char* v = std::getenv("BASALT_CAND_SMEM");
+            return !v || !*v || (std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0);
+        }();
+        const size_t smem_bytes = (size_t) rank * sizeof(float) + 2u * (size_t) top * (size_t) rank * sizeof(uint16_t) +
+                                  3u * (size_t) top * sizeof(float);
+        if (use_smem && top <= 32 && smem_bytes <= 48u * 1024u) {
+            launch_pdl(candidate_pairs_tree_smem_kernel, dim3((unsigned) max_depth), dim3((unsigned) (top * 32)),
+                       smem_bytes, st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, u_scale, c_scale);
+        } else {
+            launch_pdl(candidate_pairs_kernel<true>, dim3((unsigned) top, (unsigned) max_depth),
+                       dim3((unsigned) (std::min(top, 32) * 32)), 0, st, lp_rows, stride, top, h, pred, succ, rank,
+                       anchor, pairs, SelectorRows{}, u_scale, c_scale);
+        }
         launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, max_depth,
                    n_nodes, out, (const float*) pairs);
     } else {

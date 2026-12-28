@@ -74,7 +74,9 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
     s.mlp_pool_bytes = pool_bytes;
     s.inv_in = c.take<float>(2u * (size_t) rows * (size_t) (max_e / kHad));
     s.inv_down = c.take<float>((size_t) rows * (size_t) (max_f / kHad));
-    s.u_gu = c.take<float>(2u * (size_t) rows * (size_t) StqPromptScratch::kStripRows);
+    s.gu_strip_rows = stq_prompt_gu_strip_cap();
+    const size_t u_gu_elem = stq_prompt_ugu_bf16() ? sizeof(uint16_t) : sizeof(float);
+    s.u_gu = reinterpret_cast<float*>(c.take<uint8_t>(2u * (size_t) rows * (size_t) s.gu_strip_rows * u_gu_elem));
 }
 
 // Compile-time vs runtime PAIR1 decoder policies so one stage body serves static (hot rates) and dynamic rates;

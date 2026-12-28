@@ -281,12 +281,16 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
-                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split) {
+                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split, bool split) {
     Pack p;
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split) + 256 * kMiB;
+    // Beside them: kernel modules, cuBLAS, stream resources, and with several slots what the others hold before their first
+    // cells (logits, rings, window graphs), which no plan counts. A lone session on one card used under 64 MiB of it at 256K
+    // tokens with a 4096-token picture.
+    const uint64_t uncounted = (sessions > 1 || split ? 256 : 96) * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split, split) + uncounted;
 }
 
 bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram) {
@@ -977,13 +981,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.cards.push_back(c);
     p.host.available = ask.host_available;
     p.host.pinned += n_sess * (uint64_t) spilled * 2 * cell_bytes(g, kv, false) * (uint64_t) want;
-}
-
-uint64_t drafter_card_bytes(const Pack& pack) {
-    uint64_t n = 0;
-    for (const auto& [name, t] : pack.tensors)
-        if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
-    return n;
 }
 
 }  // namespace basalt::models::museglimmer

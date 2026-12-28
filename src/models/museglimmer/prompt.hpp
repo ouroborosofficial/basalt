@@ -39,14 +39,14 @@ public:
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
     /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
-                          size_t min_stage_bytes = 0);
+                          size_t min_stage_bytes = 0, bool split = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
     /// `adapter`: the adapter its rows run with (an index into the model's bank, -1: none).
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
-               int l1 = -1, int adapter = -1);
+               int l1 = -1, int adapter = -1, bool skip_draft = false);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
@@ -99,7 +99,7 @@ private:
     size_t stage_bytes_ = 0;
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
-                size_t min_stage_bytes = 0);
+                size_t min_stage_bytes = 0, bool split = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
@@ -107,6 +107,16 @@ private:
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
     size_t base_bytes_ = 0;
+    // Set when base_ is a reserved range backed by mapped pieces instead of one cudaMalloc block.
+    struct Piece {
+        uint64_t off = 0, bytes = 0;
+        unsigned long long handle = 0;
+    };
+    static constexpr uint64_t kPieceBytes = uint64_t(64) << 20;
+    std::vector<Piece> pieces_;
+    uint64_t range_bytes_ = 0;
+    bool map_pieces(size_t bytes);
+    void free_base();
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
@@ -133,7 +143,9 @@ private:
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
     float* zero_ = nullptr;                                     // the products' beta
-    float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
+    float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [dacc_cap_][E]
+    int dacc_cap_ = 0;                                          // rows held in dacc_ (draft_ring_cells on single card)
+    bool skip_taps_ = false;                                    // skip drafter_tap on non-tail chunks overwritten by later chunks
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)

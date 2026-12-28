@@ -39,11 +39,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if ((at + n - 1) % grid >= kRows) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const int next = pipeline && !stop && left > kRows ? std::min(grid, left) : 0;
+            // On a single card, non-tail chunks whose rows are completely overwritten by >= draft_ring_cells later
+            // prompt tokens never contribute to DFlash rings (100% bit-identical rings, faster multi-chunk prefill).
+            const bool skip_draft = !m_.cut().split() && ds_ && !stop && left >= draft_ring_cells(g_.draft);
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, skip_draft);
                 staged = next > 0;
-                if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                if (ds_ && !skip_draft) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
             } catch (const std::exception& e) {
                 if (pipeline) {
                     cudaStreamSynchronize(ps);
@@ -53,6 +56,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (ds_ && skip_draft && r.stop && r.stop()) draft_reset(at + n);
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = 0;     // no logits for these rows
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
