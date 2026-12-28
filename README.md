@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+> **MOVED -> [`ouroborosofficial/Nest-LLM` (`recipe/mistral5-nano-95b-64gb`)](https://github.com/ouroborosofficial/Nest-LLM/tree/recipe/mistral5-nano-95b-64gb)**
+>
+> This branch has moved to **[`ouroborosofficial/Nest-LLM`](https://github.com/ouroborosofficial/Nest-LLM)** (`main` unified engine + [`recipe/mistral5-nano-95b-64gb`](https://github.com/ouroborosofficial/Nest-LLM/tree/recipe/mistral5-nano-95b-64gb) & [`recipe/mistral5-nano-95b-32gb`](https://github.com/ouroborosofficial/Nest-LLM/tree/recipe/mistral5-nano-95b-32gb)). Kept live here so existing links stay working.
+---
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 > **Fork branch `mistral5-v011-exl3-nvfp4` (Basalt `v0.11.0+` — Recipe V4):** two 16 GB GPU recipes and the Blackwell kernel patches behind them —
